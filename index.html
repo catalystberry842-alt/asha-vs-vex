@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>UNDERBRIDGE: ASHA vs VEX</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./src/style.css" />
+</head>
+<body>
+  <!-- Subtle painterly brush-stroke SVG filter for titles -->
+  <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+    <defs>
+      <filter id="brush-title" x="-5%" y="-10%" width="110%" height="120%">
+        <feTurbulence type="fractalNoise" baseFrequency="0.04 0.14" numOctaves="2" seed="7" result="noise" />
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.4" xChannelSelector="R" yChannelSelector="G" />
+      </filter>
+    </defs>
+  </svg>
+
+  <canvas id="game-canvas"></canvas>
+
+  <!-- Loading Overlay -->
+  <div id="loading-screen" class="overlay active">
+    <div class="loading-box">
+      <div class="title-eyebrow">ZAUN / PILTOVER UNDERBRIDGE</div>
+      <h1 class="game-title">ASHA <span class="vs-accent">vs</span> VEX</h1>
+      <div class="loading-bar-frame">
+        <div id="loading-bar-fill"></div>
+      </div>
+      <div id="loading-status">Loading Zaun Underbridge...</div>
+    </div>
+  </div>
+
+  <!-- Title Screen -->
+  <div id="title-screen" class="overlay">
+    <div class="title-card">
+      <div class="title-eyebrow">ZAUN ARCADE BRAWLER</div>
+      <h1 class="game-title main-hero">UNDERBRIDGE</h1>
+      <div class="title-sub">ASHA <span class="vs-accent">vs</span> VEX</div>
+      <div class="title-actions">
+        <button id="btn-title-fight" class="btn-arcane btn-primary" type="button">FIGHT</button>
+        <button id="btn-title-explore" class="btn-arcane btn-secondary" type="button">EXPLORE</button>
+      </div>
+      <div class="title-hints">
+        <span>Move: Stick / WASD / Arrows</span>
+        <span>J: Jab (2× Combo) · K: Kick · L: Block · U: Special · I: Combo</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fight HUD -->
+  <div id="fight-hud" class="hud-layer">
+    <div class="hud-top">
+      <!-- ASHA Bar -->
+      <div class="fighter-hud left">
+        <div class="fighter-header">
+          <span class="fighter-name asha-name">ASHA</span>
+          <span id="asha-hp-text" class="hp-num">100</span>
+        </div>
+        <div class="hp-frame angled-left">
+          <div id="asha-hp-lag" class="hp-lag"></div>
+          <div id="asha-hp-fill" class="hp-fill asha-fill"></div>
+        </div>
+        <div class="pips-row">
+          <span id="asha-pip-0" class="win-pip"></span>
+          <span id="asha-pip-1" class="win-pip"></span>
+          <span id="asha-combo-badge" class="combo-badge"></span>
+        </div>
+      </div>
+
+      <!-- Hex Timer -->
+      <div class="timer-wrap">
+        <div class="hex-timer">
+          <span id="round-timer">60</span>
+        </div>
+        <div id="round-label" class="round-label">ROUND 1</div>
+      </div>
+
+      <!-- VEX Bar -->
+      <div class="fighter-hud right">
+        <div class="fighter-header">
+          <span id="vex-hp-text" class="hp-num">100</span>
+          <span class="fighter-name vex-name">VEX</span>
+        </div>
+        <div class="hp-frame angled-right vex-frame">
+          <div id="vex-hp-lag" class="hp-lag"></div>
+          <div id="vex-hp-fill" class="hp-fill vex-fill"></div>
+        </div>
+        <div class="pips-row right">
+          <span id="vex-combo-badge" class="combo-badge"></span>
+          <span id="vex-pip-0" class="win-pip vex-pip"></span>
+          <span id="vex-pip-1" class="win-pip vex-pip"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Explore Zone Badge -->
+  <div id="explore-hud" class="hud-layer">
+    <div class="zone-pill">
+      <span id="zone-name">ZAUN ALLEY</span>
+      <span id="elevator-hint" class="elev-hint"></span>
+    </div>
+  </div>
+
+  <!-- Top-Right Mini Controls (always available in Explore & Fight) -->
+  <div id="corner-menu" class="corner-menu">
+    <button id="btn-mode-toggle" class="mini-btn accent" type="button">FIGHT</button>
+    <button id="btn-mute" class="mini-btn" type="button" aria-label="Toggle Mute">SFX</button>
+    <button id="btn-stats" class="mini-btn" type="button" aria-label="Toggle Stats">FPS</button>
+  </div>
+
+  <!-- Big Pop-In Center Announcement (ROUND 1 / FIGHT! / K.O. / WINNER) -->
+  <div id="banner-wrap" class="banner-wrap" aria-live="polite">
+    <div id="banner-text" class="banner-text"></div>
+    <div id="banner-sub" class="banner-sub"></div>
+  </div>
+
+  <!-- Match End Modal -->
+  <div id="match-over" class="overlay">
+    <div class="title-card match-card">
+      <div class="title-eyebrow">MATCH COMPLETE</div>
+      <h2 id="winner-title" class="game-title">ASHA WINS</h2>
+      <div id="winner-score" class="title-sub">2 — 0</div>
+      <div class="title-actions">
+        <button id="btn-rematch" class="btn-arcane btn-primary" type="button">REMATCH</button>
+        <button id="btn-post-explore" class="btn-arcane btn-secondary" type="button">EXPLORE</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Touch Controls -->
+  <div id="touch-controls" class="touch-layer">
+    <div id="joystick-zone" class="joystick-zone">
+      <div id="joystick-ring" class="joystick-ring">
+        <div id="joystick-knob" class="joystick-knob"></div>
+      </div>
+    </div>
+    <div id="action-cluster" class="action-cluster">
+      <button id="btn-special" class="touch-btn btn-special" data-action="special" type="button">SPEC</button>
+      <button id="btn-kick" class="touch-btn btn-kick" data-action="kick" type="button">KICK</button>
+      <button id="btn-block" class="touch-btn btn-block" data-action="block" type="button">BLK</button>
+      <button id="btn-jab" class="touch-btn btn-jab" data-action="jab" type="button">JAB</button>
+    </div>
+  </div>
+
+  <!-- Portrait Rotate Hint -->
+  <div id="portrait-hint" class="portrait-hint">
+    <div class="portrait-card">
+      <div class="portrait-icon">⟳</div>
+      <div class="portrait-title">ROTATE TO LANDSCAPE</div>
+      <div class="portrait-sub">Best played sideways on iPhone</div>
+      <button id="btn-dismiss-portrait" class="mini-btn" type="button">PLAY ANYWAY</button>
+    </div>
+  </div>
+
+  <!-- Performance Stats Overlay -->
+  <div id="stats-overlay" class="stats-overlay"></div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
