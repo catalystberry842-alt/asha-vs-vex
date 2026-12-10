@@ -1,340 +1,418 @@
 import * as THREE from 'three';
+import * as CANNON from 'cannon-es';
+
+const MAX_DYNAMIC_BODIES = 42;
+
+function toXYZ(v, defX = 0, defY = 0, defZ = 0) {
+  if (!v) return [defX, defY, defZ];
+  if (Array.isArray(v)) return [v[0] ?? defX, v[1] ?? defY, v[2] ?? defZ];
+  return [v.x ?? defX, v.y ?? defY, v.z ?? defZ];
+}
 
 /**
- * Capsule (radius 0.32, height 1.75) character controller against static MeshBVH + kinematic elevator platform.
- * Fixed 60 Hz with 3 substeps, step height 0.35, max slope 45 deg, ground snap 0.4, gravity 28, no jump.
- * Zero per-frame heap allocations inside step().
+ * Rigid-body prop physics world powered by cannon-es.
+ * Uses simple box & cylinder colliders only (never trimesh), sleeping bodies when at rest,
+ * and an active dynamic body cap (~40) for locked 60fps+ at 1440p.
  */
-export class WorldPhysics {
-  constructor(bvh, elevatorCar) {
-    this.bvh = bvh;
-    this.elevatorCar = elevatorCar;
+export function createPhysicsWorld() {
+  const world = new CANNON.World({
+    gravity: new CANNON.Vec3(0, -18.5, 0),
+  });
+  world.allowSleep = true;
+  world.broadphase = new CANNON.SAPBroadphase(world);
+  world.solver.iterations = 7;
 
-    // Capsule parameters
-    this.radius = 0.32;
-    this.height = 1.75;
-    this.stepHeight = 0.35;
-    this.maxSlopeCos = Math.cos((45 * Math.PI) / 180); // ~0.7071
-    this.groundSnap = 0.40;
-    this.gravity = 28.0;
+  const groundMaterial = new CANNON.Material('ground');
+  const propMaterial = new CANNON.Material('prop');
 
-    // Kinematic elevator platform: x 55.5..59.0, z -4.5..-1.5, y in [0..15]
-    this.elevMinX = 55.5;
-    this.elevMaxX = 59.0;
-    this.elevMinZ = -4.5;
-    this.elevMaxZ = -1.5;
-    this.elevY = 0;
-    this.elevTargetY = 0;
-    this.elevSpeed = 3.0; // m/s
-    this.elevDwell = 0;
-    this.elevMoving = false;
-    this.elevCooldown = 0;
-    this.elevBaseCarY = elevatorCar ? elevatorCar.position.y : 0;
+  world.addContactMaterial(
+    new CANNON.ContactMaterial(groundMaterial, propMaterial, {
+      friction: 0.52,
+      restitution: 0.22,
+      contactEquationStiffness: 1e7,
+      contactEquationRelaxation: 3,
+    })
+  );
 
-    // Scratch objects (zero GC allocations)
-    this._tempBox = new THREE.Box3();
-    this._tempSeg = new THREE.Line3();
-    this._triPt = new THREE.Vector3();
-    this._capPt = new THREE.Vector3();
-    this._delta = new THREE.Vector3();
-    this._normal = new THREE.Vector3();
-    this._ray = new THREE.Ray();
-    this._rayOrig = new THREE.Vector3();
-    this._rayDir = new THREE.Vector3();
-    this._e1 = new THREE.Vector3();
-    this._e2 = new THREE.Vector3();
-    this._camDir = new THREE.Vector3();
-  }
+  world.addContactMaterial(
+    new CANNON.ContactMaterial(propMaterial, propMaterial, {
+      friction: 0.44,
+      restitution: 0.26,
+      contactEquationStiffness: 1e7,
+      contactEquationRelaxation: 3,
+    })
+  );
 
-  isInsideElevatorFootprint(x, z, margin = 0) {
-    return (
-      x >= this.elevMinX + margin &&
-      x <= this.elevMaxX - margin &&
-      z >= this.elevMinZ + margin &&
-      z <= this.elevMaxZ - margin
-    );
+  // Infinite flat ground plane at y = 0 (matches Street Zone + Rooftop Arena surface)
+  const groundBody = new CANNON.Body({
+    mass: 0,
+    material: groundMaterial,
+  });
+  groundBody.addShape(new CANNON.Plane());
+  groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+  world.addBody(groundBody);
+
+  const dynamicEntries = [];
+  const staticObstacles = [];
+
+  // Scratch vectors to avoid per-impulse GC churn
+  const _impVec = new CANNON.Vec3();
+  const _relPt = new CANNON.Vec3();
+  const _dirVec = new THREE.Vector3();
+  const _outVec = new THREE.Vector3();
+
+  function _enforceBodyCap() {
+    while (dynamicEntries.length >= MAX_DYNAMIC_BODIES) {
+      // Prefer recycling oldest debris body first; otherwise oldest sleeping body
+      let victimIdx = dynamicEntries.findIndex((e) => e.isDebris);
+      if (victimIdx === -1) {
+        victimIdx = dynamicEntries.findIndex((e) => e.body.sleepState === CANNON.Body.SLEEPING);
+      }
+      if (victimIdx === -1) victimIdx = 0;
+
+      const victim = dynamicEntries[victimIdx];
+      dynamicEntries.splice(victimIdx, 1);
+      world.removeBody(victim.body);
+      if (victim.mesh && victim.mesh.parent && victim.isDebris) {
+        victim.mesh.parent.remove(victim.mesh);
+      }
+      if (typeof victim.onRecycle === 'function') {
+        victim.onRecycle(victim);
+      }
+    }
   }
 
   /**
-   * Update kinematic elevator state based on player position; returns deltaY applied this tick.
+   * Add a static box collider (walls, parapets, market stall counters, lamp bases).
    */
-  updateElevator(dt, playerPos, enabled = true) {
-    const prevY = this.elevY;
-    if (!enabled) return 0;
+  function addStaticBox(pos, halfExtents, rotY = 0, obstacleMeta = null) {
+    const [px, py, pz] = toXYZ(pos);
+    const [hx, hy, hz] = toXYZ(halfExtents, 0.5, 0.5, 0.5);
 
-    if (this.elevCooldown > 0) this.elevCooldown = Math.max(0, this.elevCooldown - dt);
+    const body = new CANNON.Body({
+      mass: 0,
+      material: groundMaterial,
+    });
+    body.addShape(new CANNON.Box(new CANNON.Vec3(Math.max(0.05, hx), Math.max(0.05, hy), Math.max(0.05, hz))));
+    body.position.set(px, py, pz);
+    if (rotY) {
+      body.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), rotY);
+    }
+    world.addBody(body);
 
-    const onCar =
-      this.isInsideElevatorFootprint(playerPos.x, playerPos.z, 0.1) &&
-      Math.abs(playerPos.y - this.elevY) < 0.6;
+    if (obstacleMeta !== false) {
+      staticObstacles.push({
+        x: px,
+        y: py,
+        z: pz,
+        hx,
+        hy,
+        hz,
+        rotY: rotY || 0,
+        body,
+        meta: obstacleMeta || null,
+      });
+    }
 
-    if (!this.elevMoving) {
-      if (onCar && this.elevCooldown <= 0) {
-        this.elevDwell += dt;
-        if (this.elevDwell >= 0.4) {
-          this.elevMoving = true;
-          this.elevTargetY = this.elevY < 7.5 ? 15.0 : 0.0;
-          this.elevDwell = 0;
-        }
+    return body;
+  }
+
+  /**
+   * Add a dynamic rigid-body box (flower boxes, wooden crates, broken plank debris).
+   */
+  function addDynamicBox(opts = {}) {
+    _enforceBodyCap();
+
+    const {
+      mesh = null,
+      pos = { x: 0, y: 0.4, z: 0 },
+      halfExtents = { x: 0.4, y: 0.4, z: 0.4 },
+      mass = 15,
+      rotY = 0,
+      linearDamping = 0.24,
+      angularDamping = 0.34,
+      sleepSpeedLimit = 0.14,
+      sleepTimeLimit = 0.45,
+      startSleeping = true,
+      isDebris = false,
+      pivotOffsetY = 0,
+      userData = null,
+      onRecycle = null,
+    } = opts;
+
+    const [px, py, pz] = toXYZ(pos);
+    const [hx, hy, hz] = toXYZ(halfExtents, 0.4, 0.4, 0.4);
+
+    const body = new CANNON.Body({
+      mass: Math.max(0.2, mass),
+      material: propMaterial,
+      linearDamping,
+      angularDamping,
+      allowSleep: true,
+      sleepSpeedLimit,
+      sleepTimeLimit,
+    });
+    body.addShape(new CANNON.Box(new CANNON.Vec3(Math.max(0.04, hx), Math.max(0.04, hy), Math.max(0.04, hz))));
+    body.position.set(px, py, pz);
+    if (rotY) {
+      body.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), rotY);
+    }
+    body.userData = userData || {};
+
+    if (startSleeping) {
+      body.sleep();
+    }
+
+    world.addBody(body);
+
+    const entry = {
+      body,
+      mesh,
+      isDebris,
+      pivotOffsetY,
+      onRecycle,
+      initialPos: new CANNON.Vec3(px, py, pz),
+      initialQuat: body.quaternion.clone(),
+      startSleeping,
+    };
+    dynamicEntries.push(entry);
+
+    if (mesh) {
+      mesh.position.set(px, py + pivotOffsetY, pz);
+      mesh.quaternion.set(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w);
+    }
+
+    return body;
+  }
+
+  /**
+   * Add a dynamic rigid-body upright cylinder (wooden barrels, copper oil drums).
+   */
+  function addDynamicCylinder(opts = {}) {
+    _enforceBodyCap();
+
+    const {
+      mesh = null,
+      pos = { x: 0, y: 0.45, z: 0 },
+      radius = 0.42,
+      radiusTop = null,
+      radiusBottom = null,
+      height = 0.9,
+      segments = 12,
+      mass = 30,
+      rotY = 0,
+      linearDamping = 0.18,
+      angularDamping = 0.26,
+      sleepSpeedLimit = 0.14,
+      sleepTimeLimit = 0.5,
+      startSleeping = true,
+      isDebris = false,
+      pivotOffsetY = 0,
+      userData = null,
+      onRecycle = null,
+    } = opts;
+
+    const [px, py, pz] = toXYZ(pos);
+    const rTop = Math.max(0.05, radiusTop ?? radius);
+    const rBot = Math.max(0.05, radiusBottom ?? radius);
+    const h = Math.max(0.1, height);
+
+    const body = new CANNON.Body({
+      mass: Math.max(0.2, mass),
+      material: propMaterial,
+      linearDamping,
+      angularDamping,
+      allowSleep: true,
+      sleepSpeedLimit,
+      sleepTimeLimit,
+    });
+    // In cannon-es 0.20, CANNON.Cylinder is natively Y-up!
+    body.addShape(new CANNON.Cylinder(rTop, rBot, h, segments));
+    body.position.set(px, py, pz);
+    if (rotY) {
+      body.quaternion.setFromAxisAngle(new CANNON.Vec3(0, 1, 0), rotY);
+    }
+    body.userData = userData || {};
+
+    if (startSleeping) {
+      body.sleep();
+    }
+
+    world.addBody(body);
+
+    const entry = {
+      body,
+      mesh,
+      isDebris,
+      pivotOffsetY,
+      onRecycle,
+      initialPos: new CANNON.Vec3(px, py, pz),
+      initialQuat: body.quaternion.clone(),
+      startSleeping,
+    };
+    dynamicEntries.push(entry);
+
+    if (mesh) {
+      mesh.position.set(px, py + pivotOffsetY, pz);
+      mesh.quaternion.set(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w);
+    }
+
+    return body;
+  }
+
+  /**
+   * Apply a combat / shockwave impulse to all dynamic bodies within `radius` of `origin`.
+   * Combines outward radial blast with optional `dir` direction and slight upward & top-edge
+   * leverage so flower boxes tip/topple and barrels roll dramatically!
+   */
+  function applyImpulse(origin, dir, force = 120, radius = 4.5) {
+    const [ox, oy, oz] = toXYZ(origin);
+    const r = Math.max(0.2, radius);
+    const hasDir = !!(dir && (Math.abs(dir.x || 0) + Math.abs(dir.y || 0) + Math.abs(dir.z || 0) > 1e-4));
+    if (hasDir) {
+      _dirVec.set(dir.x || 0, dir.y || 0, dir.z || 0).normalize();
+    }
+
+    const impacted = [];
+
+    for (let i = 0; i < dynamicEntries.length; i++) {
+      const entry = dynamicEntries[i];
+      const body = entry.body;
+      const dx = body.position.x - ox;
+      const dy = body.position.y - oy;
+      const dz = body.position.z - oz;
+      const dist = Math.hypot(dx, dy * 0.5, dz);
+      if (dist > r) continue;
+
+      const falloff = Math.max(0.18, 1.0 - dist / r);
+      _outVec.set(dx, 0, dz);
+      if (_outVec.lengthSq() < 1e-5) {
+        _outVec.set(Math.sin(i * 1.7 + 0.3), 0, Math.cos(i * 1.7 + 0.3));
       } else {
-        this.elevDwell = 0;
+        _outVec.normalize();
       }
-    } else {
-      const diff = this.elevTargetY - this.elevY;
-      const step = this.elevSpeed * dt;
-      if (Math.abs(diff) <= step) {
-        this.elevY = this.elevTargetY;
-        this.elevMoving = false;
-        this.elevCooldown = 1.6;
+
+      if (hasDir) {
+        _outVec.lerp(_dirVec, 0.55).normalize();
+      }
+
+      const impulseMag = force * falloff;
+      _impVec.set(
+        _outVec.x * impulseMag,
+        Math.max(0.28, (hasDir ? _dirVec.y * 0.5 : 0) + 0.36) * impulseMag,
+        _outVec.z * impulseMag
+      );
+
+      // Apply slightly above center of mass for realistic topple/roll torque
+      _relPt.set(-_outVec.x * 0.12, 0.22, -_outVec.z * 0.12);
+
+      body.wakeUp();
+      body.applyImpulse(_impVec, _relPt);
+      impacted.push({ body, entry, dist, impulseMag });
+    }
+
+    return impacted;
+  }
+
+  function removeBody(body) {
+    if (!body) return;
+    world.removeBody(body);
+    const idx = dynamicEntries.findIndex((e) => e.body === body);
+    if (idx !== -1) {
+      dynamicEntries.splice(idx, 1);
+    }
+    const sIdx = staticObstacles.findIndex((o) => o.body === body);
+    if (sIdx !== -1) {
+      staticObstacles.splice(sIdx, 1);
+    }
+  }
+
+  function syncMeshes() {
+    for (let i = 0; i < dynamicEntries.length; i++) {
+      const e = dynamicEntries[i];
+      if (!e.mesh) continue;
+      e.mesh.position.set(
+        e.body.position.x,
+        e.body.position.y + e.pivotOffsetY,
+        e.body.position.z
+      );
+      e.mesh.quaternion.set(
+        e.body.quaternion.x,
+        e.body.quaternion.y,
+        e.body.quaternion.z,
+        e.body.quaternion.w
+      );
+    }
+  }
+
+  function step(dt) {
+    const clampedDt = Math.min(Math.max(dt || 0, 0), 0.05);
+    if (clampedDt <= 0) return;
+
+    world.step(1 / 60, clampedDt, 3);
+
+    // Clamp runaway velocities & sleep anything that somehow leaves bounds
+    for (let i = dynamicEntries.length - 1; i >= 0; i--) {
+      const e = dynamicEntries[i];
+      const b = e.body;
+      if (b.position.y < -12) {
+        if (e.isDebris) {
+          world.removeBody(b);
+          if (e.mesh && e.mesh.parent) e.mesh.parent.remove(e.mesh);
+          dynamicEntries.splice(i, 1);
+        } else {
+          b.position.copy(e.initialPos);
+          b.quaternion.copy(e.initialQuat);
+          b.velocity.setZero();
+          b.angularVelocity.setZero();
+          b.sleep();
+        }
+        continue;
+      }
+      const speedSq = b.velocity.lengthSquared();
+      if (speedSq > 484) {
+        // cap at 22 m/s
+        const s = 22 / Math.sqrt(speedSq);
+        b.velocity.scale(s, b.velocity);
+      }
+    }
+
+    syncMeshes();
+  }
+
+  function resetDynamicBodies() {
+    for (let i = dynamicEntries.length - 1; i >= 0; i--) {
+      const e = dynamicEntries[i];
+      if (e.isDebris) {
+        world.removeBody(e.body);
+        if (e.mesh && e.mesh.parent) e.mesh.parent.remove(e.mesh);
+        dynamicEntries.splice(i, 1);
       } else {
-        this.elevY += Math.sign(diff) * step;
+        e.body.position.copy(e.initialPos);
+        e.body.quaternion.copy(e.initialQuat);
+        e.body.velocity.setZero();
+        e.body.angularVelocity.setZero();
+        if (e.startSleeping) e.body.sleep();
+        if (e.mesh) e.mesh.visible = true;
       }
     }
-
-    const dy = this.elevY - prevY;
-    if (this.elevatorCar) {
-      this.elevatorCar.position.y = this.elevBaseCarY + this.elevY;
-    }
-    // Carry player smoothly with elevator platform
-    if (onCar && dy !== 0) {
-      playerPos.y += dy;
-    }
-    return dy;
+    syncMeshes();
   }
 
-  resetElevator(y = 0) {
-    this.elevY = y;
-    this.elevTargetY = y;
-    this.elevMoving = false;
-    this.elevDwell = 0;
-    this.elevCooldown = 0;
-    if (this.elevatorCar) {
-      this.elevatorCar.position.y = this.elevBaseCarY + y;
-    }
+  function getStaticObstacles() {
+    return staticObstacles;
   }
 
-  /**
-   * Downward raycast against static BVH + kinematic elevator platform.
-   * Returns highest walkable floor Y below yStart (within maxDist), or -Infinity.
-   */
-  sampleFloorY(x, z, yStart, maxDist = 2.0) {
-    let bestY = -Infinity;
-
-    // 1. Check kinematic elevator platform
-    if (this.isInsideElevatorFootprint(x, z, -this.radius * 0.5)) {
-      if (this.elevY <= yStart + 0.05 && this.elevY >= yStart - maxDist) {
-        bestY = this.elevY;
-      }
-    }
-
-    // 2. Downward raycast against BVH
-    this._rayOrig.set(x, yStart, z);
-    this._rayDir.set(0, -1, 0);
-    this._ray.set(this._rayOrig, this._rayDir);
-
-    const minY = yStart - maxDist;
-    this.bvh.shapecast({
-      intersectsBounds: (box) => {
-        return (
-          x >= box.min.x - 0.02 && x <= box.max.x + 0.02 &&
-          z >= box.min.z - 0.02 && z <= box.max.z + 0.02 &&
-          box.max.y >= minY && box.min.y <= yStart + 0.05
-        );
-      },
-      intersectsTriangle: (tri) => {
-        // Compute triangle normal Y
-        this._e1.subVectors(tri.b, tri.a);
-        this._e2.subVectors(tri.c, tri.a);
-        this._normal.crossVectors(this._e1, this._e2);
-        const len = this._normal.length();
-        if (len < 1e-8) return false;
-        const ny = Math.abs(this._normal.y) / len;
-        if (ny < this.maxSlopeCos) return false; // steeper than 45 degrees is wall, not floor
-
-        // Barycentric XZ test
-        const hit = this._ray.intersectTriangle(tri.a, tri.b, tri.c, false, this._triPt);
-        const hit2 = hit || this._ray.intersectTriangle(tri.a, tri.c, tri.b, false, this._triPt);
-        if (hit2) {
-          const hy = this._triPt.y;
-          if (hy <= yStart + 0.05 && hy >= minY && hy > bestY) {
-            bestY = hy;
-          }
-        }
-        return false;
-      },
-    });
-
-    return bestY;
-  }
-
-  /**
-   * Resolve capsule vs static BVH walls/ceilings/floors (1 substep).
-   */
-  _resolveCapsuleBVH(pos, velY) {
-    const r = this.radius;
-    const segBotY = pos.y + r;
-    const segTopY = pos.y + this.height - r;
-
-    this._tempSeg.start.set(pos.x, segBotY, pos.z);
-    this._tempSeg.end.set(pos.x, segTopY, pos.z);
-
-    this._tempBox.min.set(pos.x - r - 0.05, pos.y - 0.05, pos.z - r - 0.05);
-    this._tempBox.max.set(pos.x + r + 0.05, pos.y + this.height + 0.05, pos.z + r + 0.05);
-
-    let grounded = false;
-    let outVelY = velY;
-
-    this.bvh.shapecast({
-      intersectsBounds: (box) => box.intersectsBox(this._tempBox),
-      intersectsTriangle: (tri) => {
-        const dist = tri.closestPointToSegment(this._tempSeg, this._triPt, this._capPt);
-        if (dist < r) {
-          const depth = r - dist;
-          this._delta.subVectors(this._capPt, this._triPt);
-          const dLen = this._delta.length();
-          if (dLen > 1e-6) {
-            this._delta.divideScalar(dLen);
-          } else {
-            this._e1.subVectors(tri.b, tri.a);
-            this._e2.subVectors(tri.c, tri.a);
-            this._delta.crossVectors(this._e1, this._e2).normalize();
-          }
-
-          // Check triangle slope
-          this._e1.subVectors(tri.b, tri.a);
-          this._e2.subVectors(tri.c, tri.a);
-          this._normal.crossVectors(this._e1, this._e2);
-          const nLen = this._normal.length();
-          const ny = nLen > 1e-8 ? Math.abs(this._normal.y) / nLen : 0;
-
-          if (ny >= this.maxSlopeCos && this._delta.y > 0.25) {
-            // Walkable floor / stair slope: push vertically only so we don't slide backward on stairs
-            const pushY = Math.max(depth, this._triPt.y - pos.y);
-            if (pushY > 0 && pushY <= this.stepHeight + 0.25) {
-              pos.y += pushY;
-              if (outVelY < 0) outVelY = 0;
-              grounded = true;
-            }
-          } else if (this._delta.y < -0.5) {
-            // Ceiling push down
-            pos.y += this._delta.y * depth;
-          } else {
-            // Wall push horizontally only (ignore tiny step lips <= stepHeight below foot + stepHeight)
-            if (this._triPt.y > pos.y + this.stepHeight * 0.9) {
-              const hx = this._delta.x;
-              const hz = this._delta.z;
-              const hLen = Math.hypot(hx, hz);
-              if (hLen > 1e-5) {
-                pos.x += (hx / hLen) * depth;
-                pos.z += (hz / hLen) * depth;
-              }
-            }
-          }
-
-          // Update segment & box after resolution
-          this._tempSeg.start.set(pos.x, pos.y + r, pos.z);
-          this._tempSeg.end.set(pos.x, pos.y + this.height - r, pos.z);
-          this._tempBox.min.set(pos.x - r - 0.05, pos.y - 0.05, pos.z - r - 0.05);
-          this._tempBox.max.set(pos.x + r + 0.05, pos.y + this.height + 0.05, pos.z + r + 0.05);
-        }
-        return false;
-      },
-    });
-
-    // Resolve elevator car kinematic floor + elevator side walls (open West at y=0, open East at y=15)
-    if (this.isInsideElevatorFootprint(pos.x, pos.z, -r * 0.4)) {
-      if (pos.y <= this.elevY + 0.06 && pos.y >= this.elevY - 0.45 && outVelY <= 0) {
-        pos.y = this.elevY;
-        outVelY = 0;
-        grounded = true;
-      }
-    }
-
-    return { grounded, velY: outVelY };
-  }
-
-  /**
-   * Fixed 60 Hz step with 3 substeps. Mutates state { pos, velY, grounded, lastSafe }.
-   */
-  stepPlayer(state, moveX, moveZ, dt) {
-    const substeps = 3;
-    const subDt = dt / substeps;
-    let grounded = false;
-
-    for (let s = 0; s < substeps; s++) {
-      // Horizontal move
-      state.pos.x += moveX * subDt;
-      state.pos.z += moveZ * subDt;
-
-      // Vertical gravity
-      if (!state.grounded) {
-        state.velY -= this.gravity * subDt;
-      }
-      state.pos.y += state.velY * subDt;
-
-      // Step-up & slope floor probe (probe from foot + stepHeight + 0.1 down to foot - groundSnap)
-      const probeTop = state.pos.y + this.stepHeight + 0.12;
-      const probeDist = this.stepHeight + 0.12 + (state.grounded ? this.groundSnap : 0.15);
-      const floorY = this.sampleFloorY(state.pos.x, state.pos.z, probeTop, probeDist);
-
-      if (floorY > -Infinity) {
-        const dy = floorY - state.pos.y;
-        if (dy >= -this.groundSnap && dy <= this.stepHeight + 0.12) {
-          if (state.grounded || state.velY <= 0) {
-            state.pos.y = floorY;
-            state.velY = 0;
-            grounded = true;
-          }
-        }
-      }
-
-      // Capsule BVH wall/slope/ceiling resolution
-      const res = this._resolveCapsuleBVH(state.pos, state.velY);
-      state.velY = res.velY;
-      if (res.grounded) grounded = true;
-    }
-
-    state.grounded = grounded;
-    if (grounded && state.pos.y > -10) {
-      state.lastSafe.copy(state.pos);
-    }
-
-    // Respawn if somehow below y = -12
-    if (state.pos.y < -12) {
-      state.pos.copy(state.lastSafe);
-      state.velY = 0;
-      state.grounded = true;
-    }
-  }
-
-  /**
-   * Pull explore camera in front of walls using BVH raycast.
-   */
-  resolveCameraObstruction(target, desiredPos, outPos) {
-    this._camDir.subVectors(desiredPos, target);
-    const fullDist = this._camDir.length();
-    if (fullDist < 0.01) {
-      outPos.copy(desiredPos);
-      return;
-    }
-    this._camDir.divideScalar(fullDist);
-    this._ray.set(target, this._camDir);
-
-    let closest = fullDist;
-    this.bvh.shapecast({
-      intersectsBounds: (box) => this._ray.intersectsBox(box),
-      intersectsTriangle: (tri) => {
-        const h1 = this._ray.intersectTriangle(tri.a, tri.b, tri.c, false, this._triPt);
-        const h2 = h1 || this._ray.intersectTriangle(tri.a, tri.c, tri.b, false, this._triPt);
-        if (h2) {
-          const d = target.distanceTo(this._triPt);
-          if (d > 0.35 && d < closest) closest = d;
-        }
-        return false;
-      },
-    });
-
-    const finalDist = Math.max(0.85, closest - 0.32);
-    outPos.copy(target).addScaledVector(this._camDir, finalDist);
-  }
+  return {
+    world,
+    step,
+    addStaticBox,
+    addDynamicBox,
+    addDynamicCylinder,
+    applyImpulse,
+    removeBody,
+    syncMeshes,
+    getStaticObstacles,
+    resetDynamicBodies,
+  };
 }

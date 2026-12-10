@@ -1,388 +1,327 @@
 import * as THREE from 'three';
 
-let _gradMap = null;
+const _gradientCache = new Map();
 
 /**
- * 4-step Arcane cel-shading gradient map (NearestFilter, values 70, 120, 190, 255).
+ * Create a crisp NearestFilter DataTexture gradient map for Genshin / ZZZ daytime cel-shading.
+ * Default 3 steps gives bright lit band, clean midtone, and luminous daytime shadow floor.
  */
-export function getToonGradientMap() {
-  if (_gradMap) return _gradMap;
-  const data = new Uint8Array([
-    70, 70, 70, 255,
-    120, 120, 120, 255,
-    190, 190, 190, 255,
-    255, 255, 255, 255,
-  ]);
-  const tex = new THREE.DataTexture(data, 4, 1, THREE.RGBAFormat);
+export function createToonGradient(steps = 3) {
+  const n = Math.max(2, Math.min(8, Math.round(steps)));
+  if (_gradientCache.has(n)) return _gradientCache.get(n);
+
+  const data = new Uint8Array(n * 4);
+  const presets = {
+    2: [160, 255],
+    3: [156, 210, 255],
+    4: [148, 186, 222, 255],
+  };
+  const vals = presets[n] || Array.from({ length: n }, (_, i) =>
+    Math.round(152 + (i / (n - 1)) * (255 - 152))
+  );
+
+  for (let i = 0; i < n; i++) {
+    const v = vals[i];
+    data[i * 4] = v;
+    data[i * 4 + 1] = v;
+    data[i * 4 + 2] = v;
+    data[i * 4 + 3] = 255;
+  }
+
+  const tex = new THREE.DataTexture(data, n, 1, THREE.RGBAFormat);
   tex.minFilter = THREE.NearestFilter;
   tex.magFilter = THREE.NearestFilter;
   tex.generateMipmaps = false;
+  tex.colorSpace = THREE.NoColorSpace;
   tex.needsUpdate = true;
-  _gradMap = tex;
+
+  _gradientCache.set(n, tex);
   return tex;
 }
 
-/**
- * Weld vertices by spatial position while preserving skinIndex & skinWeight,
- * then compute smooth vertex normals for clean cel-shading and inverted-hull outlines.
- */
-export function weldAndComputeNormals(geom, precision = 1e4) {
-  const pos = geom.getAttribute('position');
-  const sIdx = geom.getAttribute('skinIndex');
-  const sWgt = geom.getAttribute('skinWeight');
-  const srcIdx = geom.index ? geom.index.array : null;
-  const count = srcIdx ? srcIdx.length : pos.count;
-
-  const map = new Map();
-  const newPos = [];
-  const newSIdx = [];
-  const newSWgt = [];
-  const indices = new Uint32Array(count);
-
-  for (let i = 0; i < count; i++) {
-    const vi = srcIdx ? srcIdx[i] : i;
-    const x = pos.getX(vi);
-    const y = pos.getY(vi);
-    const z = pos.getZ(vi);
-    const key = `${Math.round(x * precision)},${Math.round(y * precision)},${Math.round(z * precision)}`;
-    let ni = map.get(key);
-    if (ni === undefined) {
-      ni = newPos.length / 3;
-      map.set(key, ni);
-      newPos.push(x, y, z);
-      if (sIdx && sWgt) {
-        newSIdx.push(sIdx.getX(vi), sIdx.getY(vi), sIdx.getZ(vi), sIdx.getW(vi));
-        newSWgt.push(sWgt.getX(vi), sWgt.getY(vi), sWgt.getZ(vi), sWgt.getW(vi));
-      }
-    }
-    indices[i] = ni;
-  }
-
-  const out = new THREE.BufferGeometry();
-  out.setAttribute('position', new THREE.Float32BufferAttribute(newPos, 3));
-  if (newSIdx.length) {
-    out.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(newSIdx, 4));
-    out.setAttribute('skinWeight', new THREE.Float32BufferAttribute(newSWgt, 4));
-  }
-  const vc = newPos.length / 3;
-  out.setIndex(new THREE.BufferAttribute(vc <= 65535 ? new Uint16Array(indices) : indices, 1));
-  out.computeVertexNormals();
-  // Sanitize degenerate-triangle normals so normalize(vNormal) never yields NaN in bloom!
-  const nAttr = out.getAttribute('normal');
-  for (let i = 0; i < nAttr.count; i++) {
-    const nx = nAttr.getX(i), ny = nAttr.getY(i), nz = nAttr.getZ(i);
-    const len = Math.hypot(nx, ny, nz);
-    if (!Number.isFinite(len) || len < 1e-4) {
-      nAttr.setXYZ(i, 0, 1, 0);
-    } else {
-      nAttr.setXYZ(i, nx / len, ny / len, nz / len);
-    }
-  }
-  out.computeBoundingBox();
-  out.computeBoundingSphere();
-  return out;
+/** Legacy alias for compatibility */
+export function getToonGradientMap(steps = 3) {
+  return createToonGradient(steps);
 }
 
 /**
- * Create a MeshToonMaterial supporting per-vertex HDR emissive (`aEmissive`)
- * so gauntlets, pendant, and VEX's toxic-green arm core & tube bloom with 0 extra draw calls!
+ * Create a scale-invariant view-space extruded inverted-hull outline material.
+ * Works identically on SkinnedMesh (cm-scale Mixamo FBX) and static Mesh (any scale).
  */
-export function createFighterToonMaterial() {
-  const mat = new THREE.MeshToonMaterial({
-    color: 0xffffff,
-    vertexColors: true,
-    gradientMap: getToonGradientMap(),
+export function createOutlineMaterial(thickness = 0.008, color = 0x1a1e2e) {
+  const mat = new THREE.MeshBasicMaterial({
+    color,
+    side: THREE.BackSide,
+    fog: true,
   });
+
+  const uniforms = {
+    uOutlineThickness: { value: thickness },
+  };
+  mat.userData.outlineUniforms = uniforms;
+
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uOutlineThickness = uniforms.uOutlineThickness;
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
-        '#include <common>\nattribute vec3 aEmissive;\nvarying vec3 vVertEmissive;'
+        '#include <common>\nuniform float uOutlineThickness;'
       )
       .replace(
-        '#include <begin_vertex>',
-        '#include <begin_vertex>\nvVertEmissive = aEmissive;'
+        '#if defined ( USE_ENVMAP ) || defined ( USE_SKINNING )',
+        '#if 1'
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+        vec3 _outN = transformedNormal;
+        #ifdef FLIP_SIDED
+          _outN = -_outN;
+        #endif
+        float _outNLen = length(_outN);
+        vec3 _safeViewN = _outNLen > 1e-4 ? (_outN / _outNLen) : vec3(0.0, 1.0, 0.0);
+        float _distScale = clamp(-mvPosition.z * 0.06, 0.72, 2.0);
+        mvPosition.xyz += _safeViewN * (uOutlineThickness * _distScale);
+        gl_Position = projectionMatrix * mvPosition;`
       );
+  };
+
+  mat.customProgramCacheKey = () => 'daytime-anime-outline-v2';
+  return mat;
+}
+
+/**
+ * Create an inverted-hull outline mesh for either a SkinnedMesh (sharing the exact skeleton
+ * and bindMatrix) or a static Mesh.
+ */
+export function createOutlineMesh(mesh, thickness = 0.008, color = 0x1a1e2e) {
+  if (!mesh || !mesh.geometry) return null;
+
+  if (!mesh.geometry.getAttribute('normal')) {
+    mesh.geometry.computeVertexNormals();
+  }
+
+  const outlineMat = createOutlineMaterial(thickness, color);
+  let outline;
+
+  if (mesh.isSkinnedMesh && mesh.skeleton) {
+    outline = new THREE.SkinnedMesh(mesh.geometry, outlineMat);
+    outline.bindMode = mesh.bindMode;
+    outline.bind(mesh.skeleton, mesh.bindMatrix);
+    outline.frustumCulled = false;
+  } else {
+    outline = new THREE.Mesh(mesh.geometry, outlineMat);
+    outline.frustumCulled = mesh.frustumCulled;
+  }
+
+  outline.name = `${mesh.name || 'mesh'}_outline`;
+  outline.castShadow = false;
+  outline.receiveShadow = false;
+  outline.userData.isOutline = true;
+  outline.userData.skipCel = true;
+  return outline;
+}
+
+/**
+ * Create a daytime Genshin/ZZZ cel-shaded MeshToonMaterial with:
+ * - Crisp 3-band NearestFilter gradientMap
+ * - Warm sunlit highlights & cool sky-blue shadow tint
+ * - Optional crisp anime Fresnel rim glow
+ * - Preserved embedded diffuse/baseColor map & subtle normalMap when preserveTextures is true
+ */
+export function createCelMaterial(sourceMat, options = {}) {
+  const {
+    preserveTextures = true,
+    steps = 3,
+    normalScale = 0.35,
+    shadowTint = 0xd2dbed,
+    sunWarmth = 0xfff8ee,
+    rimColor = 0xe8f4ff,
+    rimIntensity = 0.22,
+    rimPower = 3.2,
+    color = null,
+    emissive = null,
+    emissiveIntensity = null,
+    side = null,
+  } = options;
+
+  const isSourceMat = sourceMat && sourceMat.isMaterial;
+  const srcMap = preserveTextures && isSourceMat ? sourceMat.map || null : null;
+  const srcNormal = preserveTextures && isSourceMat ? sourceMat.normalMap || null : null;
+  const srcAlpha = preserveTextures && isSourceMat ? sourceMat.alphaMap || null : null;
+  const srcEmissiveMap = preserveTextures && isSourceMat ? sourceMat.emissiveMap || null : null;
+
+  if (srcMap && srcMap.colorSpace !== THREE.SRGBColorSpace) {
+    srcMap.colorSpace = THREE.SRGBColorSpace;
+  }
+  if (srcEmissiveMap && srcEmissiveMap.colorSpace !== THREE.SRGBColorSpace) {
+    srcEmissiveMap.colorSpace = THREE.SRGBColorSpace;
+  }
+
+  let baseColor;
+  if (color !== null && !preserveTextures) {
+    baseColor = new THREE.Color(color);
+  } else if (preserveTextures && srcMap) {
+    // Keep 4K embedded diffuse textures bright (Mixamo FBX Phong often exports dim #cccccc)
+    baseColor = color !== null ? new THREE.Color(color) : new THREE.Color(0xffffff);
+  } else if (isSourceMat && sourceMat.color) {
+    baseColor = sourceMat.color.clone();
+    if (color !== null) {
+      baseColor.multiply(new THREE.Color(color));
+    }
+  } else {
+    baseColor = new THREE.Color(color !== null ? color : 0xffffff);
+  }
+
+  const baseEmissive = emissive !== null
+    ? new THREE.Color(emissive)
+    : (isSourceMat && sourceMat.emissive ? sourceMat.emissive.clone() : new THREE.Color(0x000000));
+
+  const finalEmissiveIntensity = emissiveIntensity !== null
+    ? emissiveIntensity
+    : (isSourceMat && typeof sourceMat.emissiveIntensity === 'number' ? sourceMat.emissiveIntensity : 1.0);
+
+  const params = {
+    name: isSourceMat ? sourceMat.name : '',
+    color: baseColor,
+    gradientMap: createToonGradient(steps),
+    emissive: baseEmissive,
+    emissiveIntensity: finalEmissiveIntensity,
+    transparent: isSourceMat ? Boolean(sourceMat.transparent) : false,
+    opacity: isSourceMat && typeof sourceMat.opacity === 'number' ? sourceMat.opacity : 1.0,
+    alphaTest: isSourceMat && typeof sourceMat.alphaTest === 'number' ? sourceMat.alphaTest : 0,
+    side: side !== null ? side : (isSourceMat ? sourceMat.side : THREE.FrontSide),
+    vertexColors: isSourceMat ? Boolean(sourceMat.vertexColors) : false,
+  };
+
+  if (srcMap) params.map = srcMap;
+  if (srcAlpha) params.alphaMap = srcAlpha;
+  if (srcEmissiveMap) params.emissiveMap = srcEmissiveMap;
+  if (srcNormal) {
+    params.normalMap = srcNormal;
+    params.normalScale = new THREE.Vector2(normalScale, normalScale);
+  }
+
+  const toon = new THREE.MeshToonMaterial(params);
+
+  const uShadowTint = { value: new THREE.Color(shadowTint) };
+  const uSunWarmth = { value: new THREE.Color(sunWarmth) };
+  const uRimColor = { value: new THREE.Color(rimColor) };
+  const uRimIntensity = { value: rimIntensity };
+  const uRimPower = { value: rimPower };
+
+  toon.userData.celUniforms = {
+    uShadowTint,
+    uSunWarmth,
+    uRimColor,
+    uRimIntensity,
+    uRimPower,
+  };
+
+  toon.onBeforeCompile = (shader) => {
+    shader.uniforms.uShadowTint = uShadowTint;
+    shader.uniforms.uSunWarmth = uSunWarmth;
+    shader.uniforms.uRimColor = uRimColor;
+    shader.uniforms.uRimIntensity = uRimIntensity;
+    shader.uniforms.uRimPower = uRimPower;
+
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
-        '#include <common>\nvarying vec3 vVertEmissive;'
+        `#include <common>
+        uniform vec3 uShadowTint;
+        uniform vec3 uSunWarmth;
+        uniform vec3 uRimColor;
+        uniform float uRimIntensity;
+        uniform float uRimPower;`
       )
       .replace(
-        '#include <emissivemap_fragment>',
-        '#include <emissivemap_fragment>\ntotalEmissiveRadiance += vVertEmissive;'
+        'vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;',
+        `float _baseLum = max(dot(diffuseColor.rgb, vec3(0.299, 0.587, 0.114)), 0.06);
+        float _dirLum = dot(reflectedLight.directDiffuse, vec3(0.299, 0.587, 0.114));
+        float _litBand = smoothstep(0.16, 0.58, clamp(_dirLum / _baseLum, 0.0, 1.0));
+        vec3 _celTint = mix(uShadowTint, uSunWarmth, _litBand);
+        vec3 _litColor = (reflectedLight.directDiffuse + reflectedLight.indirectDiffuse) * _celTint;
+
+        vec3 _viewDir = normalize(vViewPosition);
+        float _ndotv = clamp(dot(normalize(normal), _viewDir), 0.0, 1.0);
+        float _rimRaw = pow(1.0 - _ndotv, uRimPower);
+        float _rimStep = smoothstep(0.42, 0.78, _rimRaw);
+        float _rimUp = clamp(normal.y * 0.45 + 0.65, 0.25, 1.0);
+        vec3 _rimLight = uRimColor * (_rimStep * uRimIntensity * _rimUp * (0.45 + 0.55 * _litBand));
+
+        vec3 outgoingLight = _litColor + _rimLight + totalEmissiveRadiance;`
       );
   };
-  mat.customProgramCacheKey = () => 'arcane-fighter-toon-v1';
-  return mat;
+
+  toon.customProgramCacheKey = () => 'genshin-daytime-cel-v2';
+  return toon;
 }
 
 /**
- * Inverted-hull outline material: black-teal #04100f BackSide, extruded along normal by 0.006 (~1 cm at 1.75-1.82 scale).
+ * Recursively apply Genshin/ZZZ cel-shading (and optional inverted-hull outlines) to an Object3D.
+ * Preserves 4K embedded diffuse + subtle normalMap textures by default and supports both
+ * SkinnedMesh and static Mesh.
  */
-export function createOutlineMaterial() {
-  const mat = new THREE.MeshBasicMaterial({
-    color: 0x04100f,
-    side: THREE.BackSide,
+export function applyCelShading(object, options = {}) {
+  if (!object) return object;
+
+  const {
+    preserveTextures = true,
+    outline = false,
+    outlineThickness = 0.008,
+    outlineColor = 0x1a1e2e,
+    castShadow = true,
+    receiveShadow = true,
+  } = options;
+
+  const meshes = [];
+  object.traverse((child) => {
+    if (!child.isMesh) return;
+    if (child.userData && (child.userData.isOutline || child.userData.skipCel)) return;
+    meshes.push(child);
   });
-  mat.onBeforeCompile = (shader) => {
-    shader.vertexShader = shader.vertexShader.replace(
-      '#include <begin_vertex>',
-      '#include <begin_vertex>\ntransformed += objectNormal * 0.006;'
-    );
-  };
-  mat.customProgramCacheKey = () => 'arcane-outline-006';
-  return mat;
-}
 
-/**
- * Paint vertex colors & per-vertex HDR emissive onto ASHA or VEX
- * using dominant skin bone + rest-pose WORLD coordinates (feet y=0, head y=1, left +X, front +Z).
- */
-export function paintFighterVertices(skinnedMesh, who) {
-  const geom = skinnedMesh.geometry;
-  const pos = geom.getAttribute('position');
-  const sIdx = geom.getAttribute('skinIndex');
-  const sWgt = geom.getAttribute('skinWeight');
-  const bones = skinnedMesh.skeleton.bones;
-  const vc = pos.count;
-
-  const colors = new Float32Array(vc * 3);
-  const emissives = new Float32Array(vc * 3);
-  const c = new THREE.Color();
-  const em = new THREE.Color();
-  const wp = new THREE.Vector3();
-  const matWorld = skinnedMesh.matrixWorld;
-
-  const setVert = (i, hex, emHex = 0x000000, emStr = 0) => {
-    c.setHex(hex);
-    colors[i * 3] = c.r;
-    colors[i * 3 + 1] = c.g;
-    colors[i * 3 + 2] = c.b;
-    if (emStr > 0) {
-      em.setHex(emHex);
-      emissives[i * 3] = em.r * emStr;
-      emissives[i * 3 + 1] = em.g * emStr;
-      emissives[i * 3 + 2] = em.b * emStr;
-    }
+  const materialMap = new Map();
+  const convertMat = (m) => {
+    if (!m) return createCelMaterial(null, options);
+    if (m.userData && m.userData.skipCel) return m;
+    if (materialMap.has(m)) return materialMap.get(m);
+    const cel = createCelMaterial(m, { ...options, preserveTextures });
+    materialMap.set(m, cel);
+    return cel;
   };
 
-  for (let i = 0; i < vc; i++) {
-    // Find dominant bone
-    let bestB = 0;
-    let bestW = -1;
-    for (let k = 0; k < 4; k++) {
-      const w = k === 0 ? sWgt.getX(i) : k === 1 ? sWgt.getY(i) : k === 2 ? sWgt.getZ(i) : sWgt.getW(i);
-      if (w > bestW) {
-        bestW = w;
-        bestB = k === 0 ? sIdx.getX(i) : k === 1 ? sIdx.getY(i) : k === 2 ? sIdx.getZ(i) : sIdx.getW(i);
-      }
+  for (const mesh of meshes) {
+    if (mesh.geometry && !mesh.geometry.getAttribute('normal')) {
+      mesh.geometry.computeVertexNormals();
     }
-    const bName = bones[bestB] ? bones[bestB].name : '';
 
-    // Rest-pose world position: y in [0..1], left is +x, front is +z
-    wp.fromBufferAttribute(pos, i).applyMatrix4(matWorld);
-    const x = wp.x;
-    const y = wp.y;
-    const z = wp.z;
-    const ax = Math.abs(x);
-
-    if (who === 'asha') {
-      // ASHA reference palette (fighter-front.png)
-      if (bName.includes('Head')) {
-        // Hair: deep violet #2a1840 on crown/back/upper sides; face warm skin #a8704f
-        const isHair = (y > 0.925) || (z < 0.015 && y > 0.825) || (ax > 0.056 && y > 0.845);
-        setVert(i, isHair ? 0x2a1840 : 0xa8704f);
-      } else if (bName.includes('Neck')) {
-        // Glowing amber pendant right at front throat/chest hollow
-        if (z > 0.032 && ax < 0.022 && y < 0.815 && y > 0.765) {
-          setVert(i, 0xffb347, 0xffb347, 1.8);
-        } else {
-          setVert(i, 0xa8704f);
-        }
-      } else if (bName.includes('Hand') || bName.includes('Thumb') || bName.includes('Index') || bName.includes('Middle') || bName.includes('Ring') || bName.includes('Pinky')) {
-        // Cream hand bandages #d8cdb8 on wrist/palm, skin on fingertips
-        const isBandage = y > 0.495;
-        setVert(i, isBandage ? 0xd8cdb8 : 0xa8704f);
-      } else if (bName.includes('ForeArm')) {
-        // Upper forearm bare skin #a8704f, lower 72% brass gauntlet #b9812a with glowing amber stripe (intensity 1.6)
-        if (y > 0.652) {
-          setVert(i, 0xa8704f);
-        } else {
-          // Outer/front glowing amber core stripe along the gauntlet
-          const isGlowStripe = y > 0.545 && y < 0.635 && (ax > 0.172 && z > -0.01);
-          if (isGlowStripe) {
-            setVert(i, 0xffb347, 0xffb347, 1.6);
-          } else {
-            setVert(i, 0xb9812a);
-          }
-        }
-      } else if (bName.includes('Shoulder')) {
-        // Cropped teal jacket collar & shoulders #1f7a73
-        setVert(i, 0x1f7a73);
-      } else if (bName.includes('Arm')) {
-        // Rolled sleeve teal jacket #1f7a73 above mid-bicep, warm bronze skin below
-        if (y > 0.708) {
-          setVert(i, 0x1f7a73);
-        } else if (y > 0.692) {
-          // Rolled lighter cuff trim
-          setVert(i, 0x9aa69e);
-        } else {
-          setVert(i, 0xa8704f);
-        }
-      } else if (bName.includes('Spine2')) {
-        // Glowing amber pendant at center upper chest
-        if (z > 0.036 && ax < 0.022 && y > 0.750 && y < 0.798) {
-          setVert(i, 0xffb347, 0xffb347, 1.9);
-        } else if (z > 0.020 && ax < 0.052 && y > 0.768) {
-          // Upper chest / collarbone skin
-          setVert(i, 0xa8704f);
-        } else if (z > 0.015 && ax < 0.068) {
-          // Dark brown leather corset vest #3a2418 with tiny brass clasps
-          const isBuckle = ax < 0.015 && (Math.abs(y - 0.735) < 0.008 || Math.abs(y - 0.705) < 0.008);
-          setVert(i, isBuckle ? 0xb8862b : 0x3a2418);
-        } else {
-          // Teal cropped jacket sides & back #1f7a73
-          setVert(i, 0x1f7a73);
-        }
-      } else if (bName.includes('Spine1') || bName.includes('Spine')) {
-        if (y < 0.625 && z > 0.025 && ax < 0.058) {
-          // Brief midriff skin above belt
-          setVert(i, 0xa8704f);
-        } else if (z > 0.015 && ax < 0.068) {
-          const isBuckle = ax < 0.016 && Math.abs(y - 0.672) < 0.009;
-          setVert(i, isBuckle ? 0xb8862b : 0x3a2418);
-        } else if (y > 0.655) {
-          setVert(i, 0x1f7a73);
-        } else {
-          setVert(i, 0x3a2418);
-        }
-      } else if (bName.includes('Hips')) {
-        // Brass belt & buckle #b8862b around waist y 0.56..0.605, amber hip vial on left side
-        if (x > 0.095 && y > 0.53 && y < 0.585 && z > -0.02) {
-          setVert(i, 0xffb347, 0xffb347, 1.5);
-        } else if (y > 0.568 && y < 0.612) {
-          const isBuckle = z > 0.045 && ax < 0.032;
-          setVert(i, isBuckle ? 0xd9a43d : 0xb8862b);
-        } else {
-          setVert(i, 0x2b1f2a);
-        }
-      } else if (bName.includes('UpLeg')) {
-        // Dark plum cargo trousers #2b1f2a, brass holster strap accents near top
-        if (y > 0.555) {
-          setVert(i, 0xb8862b);
-        } else if (y < 0.345 && z > 0.015) {
-          setVert(i, 0x3a2a22); // Knee pad
-        } else {
-          setVert(i, 0x2b1f2a);
-        }
-      } else if (bName.includes('Leg')) {
-        if (y > 0.285 && z > 0.01) {
-          setVert(i, 0x3a2a22); // Knee pad
-        } else if (y < 0.215) {
-          setVert(i, 0x3a2a22); // Tall leather boots #3a2a22
-        } else {
-          setVert(i, 0x2b1f2a);
-        }
-      } else if (bName.includes('Foot') || bName.includes('Toe')) {
-        setVert(i, 0x3a2a22);
-      } else {
-        setVert(i, 0x3a2418);
-      }
+    if (Array.isArray(mesh.material)) {
+      mesh.material = mesh.material.map(convertMat);
+    } else if (mesh.material) {
+      mesh.material = convertMat(mesh.material);
     } else {
-      // VEX reference palette (rival-front.jpg)
-      // Left side is +X (mixamorigLeftArm at x=+0.165, LeftForeArm at x=+0.222, LeftHand at x=+0.288)
-      const isLeftFinger = bName.includes('LeftHand');
+      mesh.material = createCelMaterial(null, options);
+    }
 
-      if (bName.includes('Head')) {
-        // Dark brown hair #2a1c14 on crown/upper back/sides; face skin #b07a5a
-        const isHair = (y > 0.945) || (z < -0.008 && y > 0.878) || (ax > 0.058 && y > 0.91);
-        setVert(i, isHair ? 0x2a1c14 : 0xb07a5a);
-      } else if (bName.includes('Neck')) {
-        setVert(i, y < 0.822 ? 0x1a1618 : 0xb07a5a);
-      } else if (isLeftFinger) {
-        // Mechanical brass & gunmetal left hand
-        const isKnuckleBrass = (y > 0.495 || z > 0.025);
-        setVert(i, isKnuckleBrass ? 0xb8862b : 0x4a4f55);
-      } else if (bName.includes('LeftForeArm')) {
-        // Mechanical brass housing + gunmetal elbow/wrist + TOXIC-GREEN CORE (emissive #39ff6a, intensity 2.0)
-        const isGreenCore = y > 0.545 && y < 0.625 && (x > 0.225 || z > 0.015);
-        if (isGreenCore) {
-          setVert(i, 0x39ff6a, 0x39ff6a, 2.0);
-        } else if (y > 0.620 || y < 0.545) {
-          setVert(i, 0x4a4f55); // gunmetal elbow/wrist joint
-        } else {
-          setVert(i, 0xb8862b); // brass forearm plating
-        }
-      } else if (bName.includes('LeftArm')) {
-        // Mechanical left upper arm: brass shoulder pauldron at top, gunmetal shaft, toxic green tube on inner/outer side
-        const isTube = y > 0.635 && y < 0.720 && x > 0.125 && x < 0.215 && z > -0.035;
-        if (isTube && x < 0.175) {
-          setVert(i, 0x2fd65a, 0x39ff6a, 1.2);
-        } else if (y > 0.742) {
-          setVert(i, 0xb8862b); // brass shoulder pauldron
-        } else {
-          setVert(i, 0x4a4f55); // gunmetal bicep pistons
-        }
-      } else if (bName.includes('LeftShoulder')) {
-        // Torn crimson jacket collar transitioning into brass mechanical pauldron
-        if (x > 0.115) {
-          setVert(i, 0xb8862b);
-        } else {
-          setVert(i, z > 0.015 && x < 0.045 ? 0x1a1618 : 0x8e1f1f);
-        }
-      } else if (bName.includes('RightHand')) {
-        // Right hand: dark fingerless glove #1a1618 with skin fingertips #b07a5a
-        setVert(i, y > 0.495 ? 0x1a1618 : 0xb07a5a);
-      } else if (bName.includes('RightArm') || bName.includes('RightForeArm') || bName.includes('RightShoulder')) {
-        // Crimson leather jacket sleeve #8e1f1f with darker folds #5a1414
-        const fold = Math.sin(y * 75 + x * 40) < -0.25;
-        setVert(i, fold ? 0x5a1414 : 0x8e1f1f);
-      } else if (bName.includes('Spine2') || bName.includes('Spine1') || bName.includes('Spine')) {
-        // Toxic-green tube running along outer left torso/hip between left arm & canister (emissive 1.2)
-        const isLeftTube = x > 0.112 && y > 0.48 && y < 0.70 && z > -0.045;
-        if (isLeftTube) {
-          setVert(i, 0x2fd65a, 0x39ff6a, 1.2);
-        } else if (z > 0.025 && ax < 0.072) {
-          // Near-black tactical inner shirt #1a1618
-          setVert(i, 0x1a1618);
-        } else {
-          // Crimson biker jacket #8e1f1f with darker fold creases #5a1414
-          const fold = Math.sin(y * 60 + x * 35) < -0.35 || z < -0.06;
-          setVert(i, fold ? 0x5a1414 : 0x8e1f1f);
-        }
-      } else if (bName.includes('Hips')) {
-        // Left hip canister (brass caps + toxic-green glowing cylinder) + dark brown belt #2e211a + near-black trousers #1a1618
-        if (x > 0.115 && y > 0.415 && y < 0.525 && z > -0.04) {
-          const isCap = y > 0.505 || y < 0.435;
-          if (isCap) {
-            setVert(i, 0xb8862b); // brass canister cap
-          } else {
-            setVert(i, 0x2fd65a, 0x39ff6a, 1.3); // toxic green canister glow
-          }
-        } else if (y > 0.505 && y < 0.552) {
-          setVert(i, ax < 0.03 && z > 0.04 ? 0x8a8f96 : 0x2e211a); // belt & buckle
-        } else {
-          setVert(i, 0x1a1618);
-        }
-      } else if (bName.includes('UpLeg')) {
-        // Outer-left upper thigh canister overlap + near-black tactical trousers #1a1618
-        if (x > 0.135 && y > 0.425 && y < 0.505 && z > -0.03) {
-          setVert(i, 0x2fd65a, 0x39ff6a, 1.2);
-        } else {
-          setVert(i, 0x1a1618);
-        }
-      } else if (bName.includes('Leg')) {
-        // Dark brown heavy boots #2e211a below y=0.20, near-black trousers above
-        setVert(i, y < 0.205 ? 0x2e211a : 0x1a1618);
-      } else if (bName.includes('Foot') || bName.includes('Toe')) {
-        setVert(i, 0x2e211a);
-      } else {
-        setVert(i, 0x1a1618);
+    if (castShadow !== null) mesh.castShadow = Boolean(castShadow);
+    if (receiveShadow !== null) mesh.receiveShadow = Boolean(receiveShadow);
+
+    if (outline) {
+      // Remove existing outline child if re-applying
+      const prev = mesh.children.find((c) => c.userData && c.userData.isOutline);
+      if (prev) {
+        mesh.remove(prev);
+        if (prev.material) prev.material.dispose();
+      }
+      const outlineMesh = createOutlineMesh(mesh, outlineThickness, outlineColor);
+      if (outlineMesh) {
+        mesh.add(outlineMesh);
       }
     }
   }
 
-  geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  geom.setAttribute('aEmissive', new THREE.BufferAttribute(emissives, 3));
+  return object;
 }

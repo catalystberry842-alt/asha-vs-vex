@@ -5,11 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
-    "prebuild": "node scripts/bake-clips.mjs",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173"
   },
   "dependencies": {
+    "cannon-es": "^0.20.0",
     "three": "^0.175.0",
     "three-mesh-bvh": "^0.8.3"
   },
