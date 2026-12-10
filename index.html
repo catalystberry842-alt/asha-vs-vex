@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UNDERBRIDGE: ASHA vs VEX</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,700;0,800;1,800;1,900&family=Permanent+Marker&family=Rock+Salt&display=swap" rel="stylesheet" />
+  <script type="module" crossorigin src="./assets/index-Dy1Tq8az.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-oC1ANCQU.css">
+</head>
+<body>
+  <!-- Hidden SVG filters for jagged anime ink-brush distortion (works 100% offline too) -->
+  <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+    <defs>
+      <filter id="jagged-brush-filter" x="-12%" y="-18%" width="124%" height="136%">
+        <feTurbulence type="fractalNoise" baseFrequency="0.032 0.11" numOctaves="3" seed="11" result="noise" />
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="4.2" xChannelSelector="R" yChannelSelector="G" />
+      </filter>
+      <filter id="fire-edge-glow" x="-15%" y="-25%" width="130%" height="150%">
+        <feGaussianBlur stdDeviation="4" result="blur" />
+        <feFlood flood-color="#ff7a00" flood-opacity="0.9" result="color" />
+        <feComposite in="color" in2="blur" operator="in" result="glow" />
+        <feMerge>
+          <feMergeNode in="glow" />
+          <feMergeNode in="SourceGraphic" />
+        </feMerge>
+      </filter>
+    </defs>
+  </svg>
+
+  <canvas id="game-canvas"></canvas>
+
+  <!-- ═══ GAMEPLAY HUD LAYER (Exact Storyboard Layout) ═══ -->
+  <div id="gameplay-hud" class="hud-layer">
+    <!-- Top-Left: Circular ASHA Portrait + White-Framed Blue Health Bar + 3 Solid Blue Pips -->
+    <div id="player-hud" class="player-hud">
+      <div class="portrait-ring">
+        <img src="./assets/fighter-front.png" alt="ASHA" class="portrait-img" />
+      </div>
+      <div class="player-bars">
+        <div class="player-hp-frame">
+          <div id="player-hp-lag" class="player-hp-lag"></div>
+          <div id="player-hp-fill" class="player-hp-fill"></div>
+          <div class="player-hp-shine"></div>
+        </div>
+        <div id="special-pips" class="special-pips" aria-label="Special Charges">
+          <div class="special-pip"><div id="pip-fill-0" class="special-pip-fill"></div></div>
+          <div class="special-pip"><div id="pip-fill-1" class="special-pip-fill"></div></div>
+          <div class="special-pip"><div id="pip-fill-2" class="special-pip-fill"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Top-Center: VEX Boss Health Bar (visible when VEX boss is active) -->
+    <div id="boss-hud" class="boss-hud">
+      <div class="boss-header">
+        <span class="boss-name">VEX</span>
+        <span id="boss-phase-tag" class="boss-phase-tag">UNDERBRIDGE TITAN</span>
+      </div>
+      <div class="boss-hp-frame">
+        <div id="boss-hp-lag" class="boss-hp-lag"></div>
+        <div id="boss-hp-fill" class="boss-hp-fill"></div>
+        <span class="boss-divider" style="left: 30%"></span>
+        <span class="boss-divider" style="left: 65%"></span>
+      </div>
+    </div>
+
+    <!-- Top-Right: Minimal Desktop Utility Hints -->
+    <div id="desktop-hints" class="desktop-hints">
+      <span class="hint-chip"><kbd>ESC</kbd> Pause</span>
+      <span class="hint-chip" id="mute-chip"><kbd>M</kbd> <span id="mute-label">SFX ON</span></span>
+      <span class="hint-chip"><kbd>TAB</kbd> Focus</span>
+    </div>
+
+    <!-- Mid-Right: Storyboard Combo Counter (large crisp white italic numerals) -->
+    <div id="combo-wrap" class="combo-wrap" aria-live="polite">
+      <div id="combo-number" class="combo-number">0</div>
+      <div id="combo-label" class="combo-label">HITS</div>
+      <div class="combo-timer-track">
+        <div id="combo-timer-fill" class="combo-timer-fill"></div>
+      </div>
+    </div>
+
+    <!-- Bottom-Center: Contextual Combat Prompt (e.g. F — SUNRISE FINALE READY!) -->
+    <div id="special-prompt" class="special-prompt">
+      <kbd class="prompt-key">F</kbd>
+      <span class="prompt-text">SUNRISE FINALE READY!</span>
+    </div>
+
+    <!-- Bottom-Right: Circular Grey Minimap with White Paths & Crisp 'N' Compass -->
+    <div id="minimap-wrap" class="minimap-wrap">
+      <div class="minimap-north" aria-hidden="true">N</div>
+      <canvas id="minimap-canvas" width="260" height="260"></canvas>
+    </div>
+
+    <!-- Projected 3D->2D Floating Enemy Health Bars -->
+    <div id="enemy-bars-layer" class="enemy-bars-layer"></div>
+  </div>
+
+  <!-- Contextual Pop-In Banner (PARRY! / AIR COMBO! / PROCEED TO ROOFTOP ->) -->
+  <div id="combat-banner" class="combat-banner" aria-live="polite">
+    <div id="combat-banner-text" class="combat-banner-text"></div>
+  </div>
+
+  <!-- ═══ CINEMATIC OVERLAY 1: VEX JAGGED BRUSH SLAM CARD (Row 4 Frames 23-24) ═══ -->
+  <div id="vex-title-overlay" class="cinematic-overlay vex-title-overlay" aria-hidden="true">
+    <div class="vex-slam-stage">
+      <!-- Jagged diagonal black ink smear behind VEX -->
+      <svg class="vex-ink-smear" viewBox="0 0 900 260" preserveAspectRatio="none" aria-hidden="true">
+        <path
+          d="M 45 198 L 195 142 L 150 132 L 365 82 L 320 72 L 620 34 L 595 56 L 860 18 L 760 95 L 825 98 L 650 156 L 710 166 L 420 218 L 455 196 L 195 234 L 245 204 Z"
+          fill="#06080b"
+          stroke="#ffffff"
+          stroke-width="3.5"
+          stroke-linejoin="miter"
+        />
+        <path
+          d="M 110 175 L 785 52 L 735 96 L 170 206 Z"
+          fill="#050709"
+        />
+        <!-- Crisp ink-splatter streaks -->
+        <polygon points="80,148 165,122 135,140" fill="#06080b" stroke="#ffffff" stroke-width="2" />
+        <polygon points="720,175 840,136 775,168" fill="#06080b" stroke="#ffffff" stroke-width="2" />
+        <polygon points="510,25 600,6 545,35" fill="#06080b" stroke="#ffffff" stroke-width="1.8" />
+      </svg>
+      <div class="vex-brush-word" data-text="VEX">VEX</div>
+    </div>
+  </div>
+
+  <!-- ═══ CINEMATIC OVERLAY 2: SUNRISE FINALE EYE CUT-IN (Row 5 Frame 28) ═══ -->
+  <div id="sunrise-eye-cutin" class="cinematic-overlay sunrise-eye-cutin" aria-hidden="true">
+    <div class="cutin-bar-top"></div>
+    <div class="cutin-frame">
+      <!-- Stylized Cel-Shaded Anime Close-Up of ASHA's Glowing Yellow Eyes + Pink Hair + Golden Speed Lines -->
+      <svg class="cutin-art" viewBox="0 0 1600 520" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <linearGradient id="bg-gold" x1="0" y1="0" x2="1" y2="0.4">
+            <stop offset="0%" stop-color="#ffaa20" />
+            <stop offset="32%" stop-color="#ffe878" />
+            <stop offset="50%" stop-color="#fff8d6" />
+            <stop offset="72%" stop-color="#ff9922" />
+            <stop offset="100%" stop-color="#e04610" />
+          </linearGradient>
+          <linearGradient id="skin-grad" x1="0.5" y1="0" x2="0.5" y2="1">
+            <stop offset="0%" stop-color="#ffe5d2" />
+            <stop offset="75%" stop-color="#f7c8ae" />
+            <stop offset="100%" stop-color="#dfa288" />
+          </linearGradient>
+          <linearGradient id="hair-pink" x1="0.2" y1="0" x2="0.8" y2="1">
+            <stop offset="0%" stop-color="#ff95a8" />
+            <stop offset="48%" stop-color="#ea6b8b" />
+            <stop offset="100%" stop-color="#9e395f" />
+          </linearGradient>
+          <linearGradient id="hair-shadow" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#c44f72" />
+            <stop offset="100%" stop-color="#6b2243" />
+          </linearGradient>
+          <radialGradient id="eye-gold" cx="50%" cy="46%" r="54%">
+            <stop offset="0%" stop-color="#ffffff" />
+            <stop offset="28%" stop-color="#fff88e" />
+            <stop offset="68%" stop-color="#ffbe18" />
+            <stop offset="100%" stop-color="#cc5200" />
+          </radialGradient>
+          <filter id="eye-bloom" x="-30%" y="-30%" width="160%" height="160%">
+            <feGaussianBlur stdDeviation="8" result="b" />
+            <feMerge>
+              <feMergeNode in="b" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+        </defs>
+
+        <!-- Blazing Golden Speed-Line Backdrop -->
+        <rect width="1600" height="520" fill="url(#bg-gold)" />
+        <g opacity="0.55">
+          <polygon points="0,35 420,105 0,140" fill="#fff9d6" />
+          <polygon points="0,240 460,255 0,295" fill="#ffffff" />
+          <polygon points="0,390 480,350 0,465" fill="#ffcf44" />
+          <polygon points="1600,25 1140,120 1600,165" fill="#fff9d6" />
+          <polygon points="1600,225 1120,255 1600,305" fill="#ffffff" />
+          <polygon points="1600,380 1160,340 1600,485" fill="#ffbe26" />
+        </g>
+
+        <!-- Back Hair Mass -->
+        <path d="M 355 0 L 1255 0 L 1350 520 L 250 520 Z" fill="url(#hair-shadow)" />
+        <!-- Side Flowing Pink Hair Locks -->
+        <path d="M 390 0 C 330 160 310 340 230 520 L 455 520 C 460 340 480 180 515 0 Z" fill="url(#hair-pink)" stroke="#24111b" stroke-width="6" />
+        <path d="M 1210 0 C 1270 160 1290 340 1370 520 L 1145 520 C 1140 340 1120 180 1085 0 Z" fill="url(#hair-pink)" stroke="#24111b" stroke-width="6" />
+
+        <!-- Face & Cheekbones (Sleek Anime Jawline) -->
+        <path d="M 488 0 L 1112 0 L 1086 305 C 1042 428 925 496 800 508 C 675 496 558 428 514 305 Z" fill="url(#skin-grad)" stroke="#2c161f" stroke-width="5" />
+        <!-- Subtle Cel Nose Bridge Shadow & Highlight -->
+        <path d="M 794 268 L 780 368 L 810 375 L 804 268 Z" fill="#e5aa91" opacity="0.68" />
+        <path d="M 799 282 L 795 352" stroke="#fff3e8" stroke-width="3.5" stroke-linecap="round" opacity="0.7" />
+        <!-- Soft Blush / Rim Highlight -->
+        <ellipse cx="605" cy="364" rx="58" ry="17" fill="#ff8f82" opacity="0.26" />
+        <ellipse cx="995" cy="364" rx="58" ry="17" fill="#ff8f82" opacity="0.26" />
+
+        <!-- LEFT EYE (Viewer Left) -->
+        <g>
+          <!-- Sclera -->
+          <path d="M 526 244 Q 628 188 730 250 Q 688 320 578 318 Q 534 306 526 244 Z" fill="#ffffff" stroke="#180d14" stroke-width="6.5" />
+          <!-- Upper Lid Shadow -->
+          <path d="M 532 247 Q 628 200 724 252 L 718 270 Q 628 226 538 266 Z" fill="#c7b8c9" opacity="0.55" />
+          <!-- Blazing Glowing Yellow Iris -->
+          <g filter="url(#eye-bloom)">
+            <ellipse cx="634" cy="270" rx="52" ry="46" fill="url(#eye-gold)" stroke="#6a2900" stroke-width="4" />
+            <ellipse cx="634" cy="270" rx="20" ry="20" fill="#fffce0" />
+            <circle cx="653" cy="251" r="12" fill="#ffffff" />
+            <circle cx="611" cy="290" r="6.5" fill="#ffffff" />
+          </g>
+          <!-- Bold Anime Upper Eyelash & Wing -->
+          <path d="M 508 246 Q 624 172 740 250 L 730 264 Q 626 200 526 254 Z" fill="#180c14" />
+          <!-- Crisp Lower Lash Accents -->
+          <path d="M 552 313 Q 630 330 704 305" fill="none" stroke="#24101a" stroke-width="4.5" stroke-linecap="round" />
+          <path d="M 548 310 L 534 322 M 574 318 L 564 330" stroke="#24101a" stroke-width="3.5" stroke-linecap="round" />
+          <!-- Fierce Angled Eyebrow -->
+          <path d="M 522 174 L 734 214 L 726 230 L 514 192 Z" fill="#5e243d" stroke="#1c0b13" stroke-width="3" />
+        </g>
+
+        <!-- RIGHT EYE (Viewer Right) -->
+        <g>
+          <!-- Sclera -->
+          <path d="M 1074 244 Q 972 188 870 250 Q 912 320 1022 318 Q 1066 306 1074 244 Z" fill="#ffffff" stroke="#180d14" stroke-width="6.5" />
+          <!-- Upper Lid Shadow -->
+          <path d="M 1068 247 Q 972 200 876 252 L 882 270 Q 972 226 1062 266 Z" fill="#c7b8c9" opacity="0.55" />
+          <!-- Blazing Glowing Yellow Iris -->
+          <g filter="url(#eye-bloom)">
+            <ellipse cx="966" cy="270" rx="52" ry="46" fill="url(#eye-gold)" stroke="#6a2900" stroke-width="4" />
+            <ellipse cx="966" cy="270" rx="20" ry="20" fill="#fffce0" />
+            <circle cx="985" cy="251" r="12" fill="#ffffff" />
+            <circle cx="943" cy="290" r="6.5" fill="#ffffff" />
+          </g>
+          <!-- Bold Anime Upper Eyelash & Wing -->
+          <path d="M 1092 246 Q 976 172 860 250 L 870 264 Q 974 200 1074 254 Z" fill="#180c14" />
+          <!-- Crisp Lower Lash Accents -->
+          <path d="M 1048 313 Q 970 330 896 305" fill="none" stroke="#24101a" stroke-width="4.5" stroke-linecap="round" />
+          <path d="M 1052 310 L 1066 322 M 1026 318 L 1036 330" stroke="#24101a" stroke-width="3.5" stroke-linecap="round" />
+          <!-- Fierce Angled Eyebrow -->
+          <path d="M 1078 174 L 866 214 L 874 230 L 1086 192 Z" fill="#5e243d" stroke="#1c0b13" stroke-width="3" />
+        </g>
+
+        <!-- Sweeping Pink Anime Bangs Framing Face (Foreground) -->
+        <path
+          d="M 415 0 L 1185 0 L 1150 225 C 1100 130 1055 85 1015 195 C 975 110 925 70 865 220 C 835 125 812 80 790 250 C 755 110 715 70 660 205 C 615 110 565 75 510 215 C 485 140 460 115 430 235 Z"
+          fill="url(#hair-pink)"
+          stroke="#24111b"
+          stroke-width="6"
+          stroke-linejoin="round"
+        />
+        <!-- Crisp Anime Hair Gloss Highlight Band -->
+        <path
+          d="M 495 72 Q 640 42 785 68 Q 945 40 1105 76 L 1088 102 Q 945 68 785 95 Q 640 68 512 96 Z"
+          fill="#ffd2dc"
+          opacity="0.65"
+        />
+
+        <!-- Foreground Golden-White Anime Action Streaks -->
+        <g class="cutin-speedlines" opacity="0.82">
+          <line x1="0" y1="78" x2="390" y2="112" stroke="#ffffff" stroke-width="5" />
+          <line x1="0" y1="362" x2="365" y2="335" stroke="#fff099" stroke-width="7" />
+          <line x1="1600" y1="88" x2="1210" y2="122" stroke="#ffffff" stroke-width="5" />
+          <line x1="1600" y1="382" x2="1225" y2="345" stroke="#fff099" stroke-width="7" />
+        </g>
+      </svg>
+    </div>
+    <div class="cutin-bar-bottom"></div>
+  </div>
+
+  <!-- ═══ CINEMATIC OVERLAY 3: SUNRISE FINALE JAGGED BRUSH TITLE (Row 5 Frames 28-30) ═══ -->
+  <div id="sunrise-title-overlay" class="cinematic-overlay sunrise-title-overlay" aria-hidden="true">
+    <div class="sunrise-brush-wrap">
+      <div class="sunrise-brush-word" data-text="SUNRISE FINALE">SUNRISE FINALE</div>
+    </div>
+  </div>
+
+  <!-- Blinding Golden Screen Flash Overlay -->
+  <div id="screen-flash" class="screen-flash" aria-hidden="true"></div>
+
+  <!-- ═══ LOADING SCREEN ═══ -->
+  <div id="loading-screen" class="modal-overlay active">
+    <div class="modal-panel loading-panel">
+      <div class="modal-eyebrow">SUNLIT PILTOVER / UNDERBRIDGE</div>
+      <h1 class="hero-logo">UNDERBRIDGE</h1>
+      <div class="hero-sub">ASHA <span class="vs-gold">vs</span> VEX</div>
+      <div class="load-track">
+        <div id="loading-bar-fill" class="load-fill"></div>
+      </div>
+      <div id="loading-status" class="load-status">Initializing cel-shaded renderer...</div>
+    </div>
+  </div>
+
+  <!-- ═══ TITLE SCREEN (Desktop PC First — Zero Mobile / Rotate Prompts) ═══ -->
+  <div id="title-screen" class="modal-overlay">
+    <div class="modal-panel title-panel">
+      <div class="modal-eyebrow">3D CEL-SHADED ACTION BRAWLER</div>
+      <h1 class="hero-logo">UNDERBRIDGE</h1>
+      <div class="hero-sub">ASHA <span class="vs-gold">vs</span> VEX</div>
+      <p class="title-tagline">
+        Sprint through the sunlit alley, launch thugs sky-high on the copper rooftop, and unleash the Sunrise Finale against VEX.
+      </p>
+      <div class="modal-actions">
+        <button id="btn-play" class="btn-anime btn-primary" type="button">PLAY</button>
+      </div>
+      <div class="controls-grid">
+        <div class="ctrl-item"><kbd>WASD</kbd><span>Move</span></div>
+        <div class="ctrl-item"><kbd>SHIFT</kbd><span>Sprint</span></div>
+        <div class="ctrl-item"><kbd>SPACE</kbd><span>Jump / Air Chase</span></div>
+        <div class="ctrl-item"><kbd>LMB</kbd><span>Light 3-Hit Combo</span></div>
+        <div class="ctrl-item"><kbd>RMB</kbd><span>Kick / Launcher</span></div>
+        <div class="ctrl-item"><kbd>E</kbd><span>Gauntlet / Dive Slam</span></div>
+        <div class="ctrl-item"><kbd>Q</kbd><span>Block / Timed Parry</span></div>
+        <div class="ctrl-item"><kbd>CTRL / C</kbd><span>Dodge Dash</span></div>
+        <div class="ctrl-item ctrl-special"><kbd>F</kbd><span>Sunrise Finale</span></div>
+      </div>
+      <div class="gamepad-note">Desktop Mouse-Look + Full Gamepad Support (X/Y Attack · RT Gauntlet · LT Parry · B Dodge)</div>
+    </div>
+  </div>
+
+  <!-- ═══ PAUSE SCREEN ═══ -->
+  <div id="pause-screen" class="modal-overlay">
+    <div class="modal-panel pause-panel">
+      <div class="modal-eyebrow">PAUSED</div>
+      <h2 class="modal-heading">UNDERBRIDGE</h2>
+      <div class="controls-grid compact">
+        <div class="ctrl-item"><kbd>LMB</kbd><span>Light Combo</span></div>
+        <div class="ctrl-item"><kbd>RMB</kbd><span>Kick / Launcher</span></div>
+        <div class="ctrl-item"><kbd>E</kbd><span>Heavy / Dive Slam</span></div>
+        <div class="ctrl-item"><kbd>Q</kbd><span>Block / Parry</span></div>
+        <div class="ctrl-item"><kbd>CTRL / C</kbd><span>Dodge</span></div>
+        <div class="ctrl-item ctrl-special"><kbd>F</kbd><span>Sunrise Finale</span></div>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-resume" class="btn-anime btn-primary" type="button">RESUME</button>
+        <button id="btn-pause-restart" class="btn-anime btn-secondary" type="button">RESTART</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══ VICTORY SCREEN ═══ -->
+  <div id="victory-screen" class="modal-overlay">
+    <div class="modal-panel result-panel victory-panel">
+      <div class="modal-eyebrow">ROOFTOP CLEARED</div>
+      <h2 class="modal-heading victory-heading">VICTORY</h2>
+      <div id="victory-rank" class="result-rank">S</div>
+      <div id="victory-stats" class="result-stats"></div>
+      <div class="modal-actions">
+        <button id="btn-victory-restart" class="btn-anime btn-primary" type="button">PLAY AGAIN</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══ DEFEAT SCREEN ═══ -->
+  <div id="defeat-screen" class="modal-overlay">
+    <div class="modal-panel result-panel defeat-panel">
+      <div class="modal-eyebrow">KNOCKED OUT</div>
+      <h2 class="modal-heading defeat-heading">DEFEAT</h2>
+      <p class="defeat-note">Time your Q Parries, launch enemies skyward, and charge your blue pips for Sunrise Finale!</p>
+      <div class="modal-actions">
+        <button id="btn-defeat-restart" class="btn-anime btn-primary" type="button">RETRY FIGHT</button>
+      </div>
+    </div>
+  </div>
+
+</body>
+</html>
