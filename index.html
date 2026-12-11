@@ -7,8 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,700;0,800;1,800;1,900&family=Permanent+Marker&family=Rock+Salt&display=swap" rel="stylesheet" />
-  <script type="module" crossorigin src="./assets/index-Dy1Tq8az.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-oC1ANCQU.css">
+  <script type="module" crossorigin src="./assets/index-ZpeIqOMU.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-5rRN1lOv.css">
 </head>
 <body>
   <!-- Hidden SVG filters for jagged anime ink-brush distortion (works 100% offline too) -->
@@ -87,6 +87,11 @@
     <div id="special-prompt" class="special-prompt">
       <kbd class="prompt-key">F</kbd>
       <span class="prompt-text">SUNRISE FINALE READY!</span>
+    </div>
+
+    <!-- One-Time 3s First-Run Controls Hint (persisted via localStorage) -->
+    <div id="first-run-hint" class="first-run-hint" aria-live="polite">
+      LMB punch &nbsp;|&nbsp; RMB kick &nbsp;|&nbsp; E gauntlet &nbsp;|&nbsp; Q block &nbsp;|&nbsp; CTRL dodge &nbsp;|&nbsp; F finale when charged
     </div>
 
     <!-- Bottom-Right: Circular Grey Minimap with White Paths & Crisp 'N' Compass -->
@@ -332,6 +337,7 @@
         <div class="ctrl-item"><kbd>CTRL / C</kbd><span>Dodge</span></div>
         <div class="ctrl-item ctrl-special"><kbd>F</kbd><span>Sunrise Finale</span></div>
       </div>
+      <div id="pause-quality-line" class="pause-quality-line">Q: HIGH</div>
       <div class="modal-actions">
         <button id="btn-resume" class="btn-anime btn-primary" type="button">RESUME</button>
         <button id="btn-pause-restart" class="btn-anime btn-secondary" type="button">RESTART</button>
