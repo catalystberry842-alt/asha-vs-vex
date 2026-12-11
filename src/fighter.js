@@ -274,6 +274,17 @@ export class Fighter {
     this.isFallback = Boolean(instanceData.isFallback);
     this.phase = 1; // Boss phase indicator synced by AI for HUD
 
+    // Cache outline child meshes once for zero-allocation distance culling (> 25 m on thugs)
+    this._outlineMeshes = [];
+    this._outlinesVisible = true;
+    if (this.root) {
+      this.root.traverse((obj) => {
+        if (obj.userData && obj.userData.isOutline) {
+          this._outlineMeshes.push(obj);
+        }
+      });
+    }
+
     // Dimensions & movement tuning
     this.radius = options.radius ?? (this.role === 'vex' ? 1.05 : this.role === 'thug' ? 0.62 : 0.45);
     this.reachScale = options.reachScale ?? (this.role === 'vex' ? 1.55 : this.role === 'thug' ? 1.12 : 1.0);
@@ -357,6 +368,15 @@ export class Fighter {
 
   get isAlive() {
     return this.hp > 0 && this.state !== 'ko';
+  }
+
+  setOutlinesVisible(visible) {
+    const v = Boolean(visible);
+    if (this._outlinesVisible === v) return;
+    this._outlinesVisible = v;
+    for (let i = 0; i < this._outlineMeshes.length; i++) {
+      this._outlineMeshes[i].visible = v;
+    }
   }
 
   get alive() {

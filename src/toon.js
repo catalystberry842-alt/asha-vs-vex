@@ -44,11 +44,16 @@ export function getToonGradientMap(steps = 3) {
   return createToonGradient(steps);
 }
 
+const _outlineMatCache = new Map();
+
 /**
- * Create a scale-invariant view-space extruded inverted-hull outline material.
- * Works identically on SkinnedMesh (cm-scale Mixamo FBX) and static Mesh (any scale).
+ * Create (or reuse cached) scale-invariant view-space extruded inverted-hull outline material.
+ * Works identically on SkinnedMesh (cm-scale Mixamo FBX/GLB) and static Mesh (any scale).
  */
 export function createOutlineMaterial(thickness = 0.008, color = 0x1a1e2e) {
+  const key = `${Number(thickness).toFixed(4)}_${new THREE.Color(color).getHexString()}`;
+  if (_outlineMatCache.has(key)) return _outlineMatCache.get(key);
+
   const mat = new THREE.MeshBasicMaterial({
     color,
     side: THREE.BackSide,
@@ -88,6 +93,7 @@ export function createOutlineMaterial(thickness = 0.008, color = 0x1a1e2e) {
   };
 
   mat.customProgramCacheKey = () => 'daytime-anime-outline-v2';
+  _outlineMatCache.set(key, mat);
   return mat;
 }
 

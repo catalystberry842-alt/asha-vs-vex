@@ -1,15 +1,65 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { applyCelShading, createCelMaterial, createOutlineMesh } from './toon.js';
 import { createPhysicsWorld } from './physics.js';
 import { loadAndPlaceProps } from './props.js';
+import { loadWithProgress } from './assetTracker.js';
 
 const gltfLoader = new GLTFLoader();
+const rgbeLoader = new RGBELoader();
 
-function loadGlb(url) {
-  return new Promise((resolve, reject) => {
-    gltfLoader.load(url, resolve, undefined, reject);
-  });
+function loadGlb(url, tracker, id, label) {
+  return loadWithProgress(gltfLoader, url, tracker, id, label);
+}
+
+/**
+ * Load 2K Poly Haven daytime sky HDRI into PMREM environment map for real IBL reflections
+ * and soft daytime sky fill on PBR props, ground, copper roofs, and distant castle.
+ */
+async function loadDaytimeHDRI(scene, renderer, tracker) {
+  if (!renderer) return null;
+  try {
+    const hdrTex = await loadWithProgress(
+      rgbeLoader,
+      './assets/sky_daytime.hdr',
+      tracker,
+      'sky_hdri',
+      'Loading daytime sky lighting...'
+    );
+    // Soft-clamp extreme solar disc spikes (Poly Haven daytime HDRIs peak at ~65504)
+    // in-place on HalfFloat data so PMREMGenerator works on all GPUs without blowing out diffuse PBR floors
+    const data = hdrTex.image?.data;
+    if (data && data.length && THREE.DataUtils?.fromHalfFloat && THREE.DataUtils?.toHalfFloat) {
+      const knee = 3.0;
+      const head = 1.5;
+      for (let i = 0; i < data.length; i += 4) {
+        for (let c = 0; c < 3; c++) {
+          const v = THREE.DataUtils.fromHalfFloat(data[i + c]);
+          if (!Number.isFinite(v) || v < 0) {
+            data[i + c] = 0;
+          } else if (v > knee) {
+            const clamped = knee + Math.tanh((v - knee) / 10.0) * head;
+            data[i + c] = THREE.DataUtils.toHalfFloat(clamped);
+          }
+        }
+      }
+      hdrTex.needsUpdate = true;
+    }
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    pmrem.compileEquirectangularShader();
+    const envRT = pmrem.fromEquirectangular(hdrTex);
+    hdrTex.dispose();
+    pmrem.dispose();
+    scene.environment = envRT.texture;
+    if ('environmentIntensity' in scene) {
+      scene.environmentIntensity = 0.58;
+    }
+    return envRT;
+  } catch (err) {
+    console.warn('[world] Daytime HDRI failed to load, continuing with hemisphere/directional fill:', err);
+    return null;
+  }
 }
 
 /**
@@ -23,14 +73,14 @@ function createCobblestoneTexture(anisotropy = 8) {
   const ctx = c.getContext('2d');
 
   // Mortar base (warm sunlit stone mortar so shadows never crush dark blue)
-  ctx.fillStyle = '#7e7c80';
+  ctx.fillStyle = '#66646a';
   ctx.fillRect(0, 0, size, size);
 
   const rows = 12;
   const cols = 8;
   const cellH = size / rows;
   const cellW = size / cols;
-  const palette = ['#b2b4bc', '#bebbb4', '#a8adb8', '#c4bbb0', '#b5b7bf', '#cbc5bb'];
+  const palette = ['#989ba5', '#a5a19a', '#8f949f', '#ac9f93', '#9b9da6', '#b2aaa0'];
 
   let seed = 42;
   const rand = () => {
@@ -53,7 +103,7 @@ function createCobblestoneTexture(anisotropy = 8) {
       ctx.fill();
 
       // Subtle top sunlit bevel highlight
-      ctx.fillStyle = 'rgba(255, 250, 240, 0.22)';
+      ctx.fillStyle = 'rgba(255, 250, 240, 0.16)';
       ctx.fillRect(x + 4, y + 2, w - 8, 5);
     }
   }
@@ -80,7 +130,7 @@ function createRooftopPanelTexture(anisotropy = 8) {
   const ctx = c.getContext('2d');
 
   // Sun-baked warm stone-copper base
-  ctx.fillStyle = '#d4cbbd';
+  ctx.fillStyle = '#bfb2a0';
   ctx.fillRect(0, 0, size, size);
 
   const cx = size * 0.5;
@@ -88,7 +138,7 @@ function createRooftopPanelTexture(anisotropy = 8) {
 
   // Concentric overlapping rooftop panel rings
   const ringCount = 9;
-  const tones = ['#d4cbbd', '#ccc3b5', '#dad1c2', '#d0c7b9', '#dcd2c4'];
+  const tones = ['#bfb2a0', '#b5a896', '#c5b7a5', '#b9ac9b', '#c8bba9'];
   for (let i = ringCount; i >= 1; i--) {
     const r = (i / ringCount) * (size * 0.49);
     ctx.fillStyle = tones[i % tones.length];
@@ -97,12 +147,12 @@ function createRooftopPanelTexture(anisotropy = 8) {
     ctx.fill();
 
     // Seam ring
-    ctx.strokeStyle = '#8b8278';
+    ctx.strokeStyle = '#6f655c';
     ctx.lineWidth = 4;
     ctx.stroke();
 
     // Sunlit inner edge highlight
-    ctx.strokeStyle = 'rgba(255, 248, 236, 0.30)';
+    ctx.strokeStyle = 'rgba(255, 248, 236, 0.20)';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.arc(cx, cy, r - 4, 0, Math.PI * 2);
@@ -111,7 +161,7 @@ function createRooftopPanelTexture(anisotropy = 8) {
 
   // Radial curved panel joints + rivet dots
   const spokes = 24;
-  ctx.strokeStyle = '#8d847a';
+  ctx.strokeStyle = '#73695f';
   ctx.lineWidth = 3;
   for (let s = 0; s < spokes; s++) {
     const a = (s / spokes) * Math.PI * 2;
@@ -356,6 +406,7 @@ function createDaytimeSkyDome() {
   const skyMesh = new THREE.Mesh(skyGeom, skyMat);
   skyMesh.frustumCulled = false;
   skyMesh.renderOrder = -100;
+  skyMesh.userData.skipAO = true;
   return skyMesh;
 }
 
@@ -365,6 +416,7 @@ function createDaytimeSkyDome() {
 function createStylizedClouds(scene) {
   const cloudGroup = new THREE.Group();
   cloudGroup.name = 'daytime_clouds';
+  cloudGroup.userData.skipAO = true;
   scene.add(cloudGroup);
 
   const puffGeom = new THREE.IcosahedronGeometry(1, 2);
@@ -478,15 +530,15 @@ function buildStreetZone(worldGroup, physics, anisotropy) {
   streetGroup.name = 'street_zone';
   worldGroup.add(streetGroup);
 
-  // 1. Cobblestone Street Pavement (X: -5.2..5.2, Z: -3.5..28.5)
+  // 1. Cobblestone Street Pavement (X: -5.2..5.2, Z: -3.5..28.5) — PBR stone catching daytime HDRI sheen
   const cobbleTex = createCobblestoneTexture(anisotropy);
-  const cobbleMat = createCelMaterial(null, {
-    preserveTextures: false,
+  const cobbleMat = new THREE.MeshStandardMaterial({
+    map: cobbleTex,
     color: 0xffffff,
-    rimIntensity: 0.04,
+    roughness: 0.80,
+    metalness: 0.05,
+    envMapIntensity: 0.72,
   });
-  cobbleMat.map = cobbleTex;
-  cobbleMat.needsUpdate = true;
 
   const streetFloor = new THREE.Mesh(new THREE.BoxGeometry(10.6, 0.8, 32.5), cobbleMat);
   streetFloor.position.set(0, -0.4, 12.6);
@@ -748,17 +800,22 @@ function buildRooftopArena(worldGroup, physics, layout, anisotropy) {
   const cz = layout.rooftopCenter.z;
   const deckR = layout.rooftopRadius + 1.1; // 18.6m visual deck
 
-  // 1. Main Sunlit Rooftop Deck (overlapping copper/metal panels)
+  // 1. Main Sunlit Rooftop Deck (overlapping copper/metal panels — PBR catching soft sky reflections)
   const panelTex = createRooftopPanelTexture(anisotropy);
-  const deckMat = createCelMaterial(null, {
-    preserveTextures: false,
+  const deckMat = new THREE.MeshStandardMaterial({
+    map: panelTex,
     color: 0xffffff,
-    rimIntensity: 0.06,
+    roughness: 0.74,
+    metalness: 0.14,
+    envMapIntensity: 0.72,
   });
-  deckMat.map = panelTex;
-  deckMat.needsUpdate = true;
 
-  const deckEdgeMat = createCelMaterial(null, { color: 0x8d5736, preserveTextures: false, rimIntensity: 0.14 });
+  const deckEdgeMat = new THREE.MeshStandardMaterial({
+    color: 0x9b5f3a,
+    roughness: 0.42,
+    metalness: 0.65,
+    envMapIntensity: 0.92,
+  });
   const deckMesh = new THREE.Mesh(
     new THREE.CylinderGeometry(deckR, deckR + 1.6, 1.4, 48),
     [deckEdgeMat, deckMat, deckEdgeMat]
@@ -869,9 +926,13 @@ function buildRooftopArena(worldGroup, physics, layout, anisotropy) {
 
   // 3. Surrounding Curved Copper-Brown Dome Roofs & Blue-Tiled Lower-Town Roofs (iconic horizon framing!)
   const copperTex = createCopperDomeTexture(anisotropy);
-  const copperDomeMat = createCelMaterial(null, { preserveTextures: false, color: 0xffffff, rimIntensity: 0.20 });
-  copperDomeMat.map = copperTex;
-  copperDomeMat.needsUpdate = true;
+  const copperDomeMat = new THREE.MeshStandardMaterial({
+    map: copperTex,
+    color: 0xffffff,
+    roughness: 0.42,
+    metalness: 0.58,
+    envMapIntensity: 0.95,
+  });
 
   const blueRoofTex = createBlueRoofTileTexture(anisotropy);
   const townBlueMat = createCelMaterial(null, { preserveTextures: false, color: 0xffffff, rimIntensity: 0.16 });
@@ -950,9 +1011,9 @@ function buildRooftopArena(worldGroup, physics, layout, anisotropy) {
  * (hides all magenta collider_* meshes and dark clutter, converts remaining geometry to warm
  * daytime cel-shaded town colours).
  */
-async function integrateMapBackdrop(scene) {
+async function integrateMapBackdrop(scene, tracker = null) {
   try {
-    const gltf = await loadGlb('./assets/map.glb');
+    const gltf = await loadGlb('./assets/map.glb', tracker, 'map_glb', 'Loading city backdrop...');
     const mapRoot = gltf.scene;
     mapRoot.name = 'map_glb_backdrop';
 
@@ -1024,9 +1085,9 @@ async function integrateMapBackdrop(scene) {
  * position far behind the north edge of the Rooftop Arena with atmospheric sky-haze blending
  * (no shadows, no physics).
  */
-async function loadDistantCastle(scene) {
+async function loadDistantCastle(scene, tracker = null) {
   try {
-    const gltf = await loadGlb('./assets/props/prop_castle.glb');
+    const gltf = await loadGlb('./assets/props/prop_castle.glb', tracker, 'prop_castle', 'Loading distant castle...');
     const castle = gltf.scene;
     castle.name = 'distant_fantasy_castle';
 
@@ -1044,27 +1105,69 @@ async function loadDistantCastle(scene) {
     const scaledCenter = new THREE.Vector3();
     scaledBox.getCenter(scaledCenter);
 
-    // Apply atmospheric sky-haze tint so the 220m citadel blends into the blue daytime horizon
-    applyCelShading(castle, {
-      preserveTextures: true,
-      color: 0xaad0f2,
-      outline: false,
-      shadowTint: 0x8db8e6,
-      sunWarmth: 0xdff0ff,
-      rimColor: 0xeaf6ff,
-      rimIntensity: 0.22,
-      castShadow: false,
-      receiveShadow: false,
-    });
-
     castle.traverse((obj) => {
-      if (obj.isMesh) {
-        obj.castShadow = false;
-        obj.receiveShadow = false;
-        if (obj.material) {
-          obj.material.fog = true;
-        }
-      }
+      if (!obj.isMesh) return;
+      obj.castShadow = false;
+      obj.receiveShadow = false;
+
+      const srcMats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      const nextMats = srcMats.map((srcMat) => {
+        if (!srcMat) return srcMat;
+        const map = srcMat.map || null;
+        if (map) map.colorSpace = THREE.SRGBColorSpace;
+        const mat = new THREE.MeshStandardMaterial({
+          name: srcMat.name || 'castle_mat',
+          color: 0xfffaf2,
+          map,
+          normalMap: srcMat.normalMap || null,
+          normalScale: new THREE.Vector2(0.80, 0.80),
+          roughnessMap: srcMat.roughnessMap || null,
+          aoMap: srcMat.aoMap || null,
+          aoMapIntensity: 0.92,
+          roughness: srcMat.roughnessMap ? 0.95 : 0.88,
+          metalness: 0.03,
+          envMapIntensity: 0.36,
+          fog: false, // Custom light 8-16% atmospheric haze below so towers/windows/blue roofs stay crisp
+        });
+
+        mat.onBeforeCompile = (shader) => {
+          shader.vertexShader = shader.vertexShader
+            .replace(
+              '#include <common>',
+              '#include <common>\nvarying vec3 vCastleWorldPos;'
+            )
+            .replace(
+              '#include <worldpos_vertex>',
+              '#include <worldpos_vertex>\nvCastleWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;'
+            );
+
+          shader.fragmentShader = shader.fragmentShader
+            .replace(
+              '#include <common>',
+              '#include <common>\nvarying vec3 vCastleWorldPos;'
+            )
+            .replace(
+              '#include <dithering_fragment>',
+              `
+              // Linear-space saturation & crisp midtone contrast so cream stone, blue roofs & dark arches pop
+              vec3 _cCol = max(gl_FragColor.rgb, vec3(0.0));
+              float _cLum = dot(_cCol, vec3(0.2126, 0.7152, 0.0722));
+              _cCol = mix(vec3(_cLum), _cCol, 1.38);
+              _cCol = pow(max(_cCol, vec3(0.0)), vec3(1.10));
+              // Light 8-16% daytime horizon haze so stone/roofs stay vivid and never read like pale blue ice
+              float _elevT = clamp((vCastleWorldPos.y + 40.0) / 170.0, 0.0, 1.0);
+              float _hazeAmt = mix(0.16, 0.08, _elevT);
+              vec3 _skyHazeLin = vec3(0.38, 0.56, 0.78);
+              gl_FragColor.rgb = mix(_cCol, _skyHazeLin, _hazeAmt);
+              #include <dithering_fragment>
+              `
+            );
+        };
+        mat.customProgramCacheKey = () => 'distant-castle-crisp-haze-v3';
+        return mat;
+      });
+
+      obj.material = Array.isArray(obj.material) ? nextMats : nextMats[0];
     });
 
     const holder = new THREE.Group();
@@ -1072,8 +1175,8 @@ async function loadDistantCastle(scene) {
     castle.position.set(-scaledCenter.x, -scaledBox.min.y, -scaledCenter.z);
     holder.add(castle);
 
-    // Placed dead-center north beyond the Rooftop Arena so it crowns the horizon in BOTH zones!
-    holder.position.set(0, -68, -245);
+    // Placed dead-center north beyond the Rooftop Arena, visible from both Street & Rooftop beneath the clouds
+    holder.position.set(0, -58, -245);
     holder.rotation.y = 0.12;
     scene.add(holder);
     return holder;
@@ -1101,45 +1204,254 @@ async function loadDistantCastle(scene) {
 }
 
 /**
- * Create the complete bright-daytime anime 2-zone world (Street Zone + Rooftop Arena),
- * sky dome, drifting cumulus clouds, crisp sunlight shadows, atmospheric fog, distant castle,
- * cannon-es physics, and interactive knockable/breakable props.
+ * Build daytime atmospheric polish:
+ *  - Soft sun glare sprite + subtle diagonal warm light shafts toward the sun direction
+ *  - Light floating sunlit dust & warm ember motes drifting gently across the street and rooftop
  */
-export async function createWorld(scene, renderer) {
+function createDaytimeAtmosphere(scene, sunDir) {
+  const atmoGroup = new THREE.Group();
+  atmoGroup.name = 'daytime_atmosphere';
+  atmoGroup.userData.skipAO = true;
+  scene.add(atmoGroup);
+
+  // 1. Soft radial sun glare sprite positioned high in the sky along sunDir
+  const glareCanvas = document.createElement('canvas');
+  glareCanvas.width = 256;
+  glareCanvas.height = 256;
+  const gctx = glareCanvas.getContext('2d');
+  const rad = gctx.createRadialGradient(128, 128, 4, 128, 128, 126);
+  rad.addColorStop(0.0, 'rgba(255, 252, 232, 0.95)');
+  rad.addColorStop(0.18, 'rgba(255, 235, 175, 0.55)');
+  rad.addColorStop(0.45, 'rgba(255, 214, 130, 0.16)');
+  rad.addColorStop(1.0, 'rgba(255, 200, 110, 0.0)');
+  gctx.fillStyle = rad;
+  gctx.fillRect(0, 0, 256, 256);
+
+  const glareTex = new THREE.CanvasTexture(glareCanvas);
+  glareTex.colorSpace = THREE.SRGBColorSpace;
+  const glareMat = new THREE.SpriteMaterial({
+    map: glareTex,
+    color: new THREE.Color(1.45, 1.32, 1.05),
+    transparent: true,
+    opacity: 0.72,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
+  });
+  const sunGlare = new THREE.Sprite(glareMat);
+  sunGlare.position.copy(sunDir).multiplyScalar(290);
+  sunGlare.scale.set(95, 95, 1);
+  sunGlare.userData.skipAO = true;
+  atmoGroup.add(sunGlare);
+
+  // 2. Subtle diagonal sunlit light shafts drifting softly across the cobblestone alley & rooftop edge
+  const shaftCanvas = document.createElement('canvas');
+  shaftCanvas.width = 128;
+  shaftCanvas.height = 256;
+  const sctx = shaftCanvas.getContext('2d');
+  const sgrad = sctx.createLinearGradient(0, 0, 0, 256);
+  sgrad.addColorStop(0.0, 'rgba(255, 244, 204, 0.0)');
+  sgrad.addColorStop(0.28, 'rgba(255, 240, 196, 0.16)');
+  sgrad.addColorStop(0.68, 'rgba(255, 232, 178, 0.09)');
+  sgrad.addColorStop(1.0, 'rgba(255, 224, 160, 0.0)');
+  sctx.fillStyle = sgrad;
+  sctx.fillRect(0, 0, 128, 256);
+
+  const hMask = sctx.createLinearGradient(0, 0, 128, 0);
+  hMask.addColorStop(0, 'rgba(0,0,0,0)');
+  hMask.addColorStop(0.5, 'rgba(255,255,255,1)');
+  hMask.addColorStop(1, 'rgba(0,0,0,0)');
+  sctx.globalCompositeOperation = 'destination-in';
+  sctx.fillStyle = hMask;
+  sctx.fillRect(0, 0, 128, 256);
+
+  const shaftTex = new THREE.CanvasTexture(shaftCanvas);
+  shaftTex.colorSpace = THREE.SRGBColorSpace;
+  const shaftMat = new THREE.MeshBasicMaterial({
+    map: shaftTex,
+    transparent: true,
+    opacity: 0.24,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    fog: false,
+  });
+  const shaftGeom = new THREE.PlaneGeometry(5.5, 16.5);
+  const shaftPositions = [
+    { x: -1.4, y: 6.2, z: 17.5, ry: 0.35 },
+    { x:  1.2, y: 6.5, z:  8.5, ry: 0.42 },
+    { x: -5.5, y: 7.4, z: -14.0, ry: 0.28 },
+    { x:  6.2, y: 7.8, z: -22.5, ry: 0.32 },
+  ];
+  const shafts = [];
+  for (let i = 0; i < shaftPositions.length; i++) {
+    const sp = shaftPositions[i];
+    const m = new THREE.Mesh(shaftGeom, shaftMat);
+    m.position.set(sp.x, sp.y, sp.z);
+    m.rotation.set(0.18, sp.ry, -0.42);
+    m.userData.skipAO = true;
+    atmoGroup.add(m);
+    shafts.push({ mesh: m, baseX: sp.x, phase: i * 1.4 });
+  }
+
+  // 3. Light floating sunlit dust & warm ember motes across the Street Zone & Rooftop Arena
+  const count = 200;
+  const positions = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 3);
+  const seeds = new Float32Array(count * 3);
+  const cDust = new THREE.Color(0xfff6dc);
+  const cEmber = new THREE.Color(0xffb454);
+
+  for (let i = 0; i < count; i++) {
+    const inStreet = i < 75;
+    if (inStreet) {
+      positions[i * 3] = (Math.random() - 0.5) * 8.2;
+      positions[i * 3 + 1] = 0.5 + Math.random() * 5.8;
+      positions[i * 3 + 2] = -2 + Math.random() * 27;
+    } else {
+      const ang = Math.random() * Math.PI * 2;
+      const radDist = Math.sqrt(Math.random()) * 17.2;
+      positions[i * 3] = Math.cos(ang) * radDist;
+      positions[i * 3 + 1] = 0.45 + Math.random() * 7.0;
+      positions[i * 3 + 2] = -20 + Math.sin(ang) * radDist;
+    }
+    const isEmber = i % 5 === 0;
+    const c = isEmber ? cEmber : cDust;
+    colors[i * 3] = c.r;
+    colors[i * 3 + 1] = c.g;
+    colors[i * 3 + 2] = c.b;
+    seeds[i * 3] = Math.random() * Math.PI * 2;
+    seeds[i * 3 + 1] = 0.22 + Math.random() * 0.42;
+    seeds[i * 3 + 2] = 0.14 + Math.random() * 0.28;
+  }
+
+  const moteGeom = new THREE.BufferGeometry();
+  moteGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  moteGeom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+  const moteCanvas = document.createElement('canvas');
+  moteCanvas.width = 64;
+  moteCanvas.height = 64;
+  const mctx = moteCanvas.getContext('2d');
+  const mgrad = mctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  mgrad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+  mgrad.addColorStop(0.45, 'rgba(255, 240, 200, 0.65)');
+  mgrad.addColorStop(1.0, 'rgba(255, 220, 150, 0.0)');
+  mctx.fillStyle = mgrad;
+  mctx.fillRect(0, 0, 64, 64);
+  const moteTex = new THREE.CanvasTexture(moteCanvas);
+
+  const moteMat = new THREE.PointsMaterial({
+    size: 0.16,
+    map: moteTex,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.52,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    sizeAttenuation: true,
+  });
+  const motes = new THREE.Points(moteGeom, moteMat);
+  motes.userData.skipAO = true;
+  atmoGroup.add(motes);
+
+  return {
+    group: atmoGroup,
+    update(dt, time) {
+      const posAttr = moteGeom.getAttribute('position');
+      const arr = posAttr.array;
+      for (let i = 0; i < count; i++) {
+        const ph = seeds[i * 3];
+        const rise = seeds[i * 3 + 1];
+        const drift = seeds[i * 3 + 2];
+        arr[i * 3] += Math.sin(time * 0.65 + ph) * drift * dt;
+        arr[i * 3 + 1] += rise * dt;
+        arr[i * 3 + 2] += Math.cos(time * 0.55 + ph) * drift * dt;
+        if (arr[i * 3 + 1] > 7.6) {
+          arr[i * 3 + 1] = 0.45;
+        }
+      }
+      posAttr.needsUpdate = true;
+
+      for (let i = 0; i < shafts.length; i++) {
+        const sh = shafts[i];
+        sh.mesh.position.x = sh.baseX + Math.sin(time * 0.35 + sh.phase) * 0.35;
+      }
+    },
+  };
+}
+
+/**
+ * Create the complete bright-daytime anime 2-zone world (Street Zone + Rooftop Arena),
+ * sky dome, drifting cumulus clouds, crisp sunlight shadows, HDRI IBL, atmospheric fog,
+ * distant castle, cannon-es physics, and interactive knockable/breakable props.
+ */
+export async function createWorld(scene, renderer, tracker = null) {
   const anisotropy = renderer ? Math.min(8, renderer.capabilities.getMaxAnisotropy()) : 4;
 
   // 1. Bright Daytime Sky, Atmospheric Fog & Sunlight Rig
   scene.background = new THREE.Color(0x6ec0ff);
-  scene.fog = new THREE.Fog(0xbadfff, 105, 360);
+  scene.fog = new THREE.Fog(0xc4e2ff, 125, 420);
 
   const skyDome = createDaytimeSkyDome();
   scene.add(skyDome);
 
   const clouds = createStylizedClouds(scene);
 
-  // Crisp daytime sunlight with 2048x2048 shadow map for sharp shadows + fast frame times
-  const sunLight = new THREE.DirectionalLight(0xfff7ea, 2.05);
-  sunLight.position.set(38, 66, 30);
-  sunLight.target.position.set(0, 0, -4);
+  const sunOffset = new THREE.Vector3(34, 62, 26);
+  const sunDir = sunOffset.clone().normalize();
+  const atmosphere = createDaytimeAtmosphere(scene, sunDir);
+
+  // Warm daytime sun DirectionalLight with tight player-fitted PCFSoftShadowMap (radius 3.5)
+  const sunLight = new THREE.DirectionalLight(0xfff4de, 1.60);
+  sunLight.position.copy(sunOffset);
+  sunLight.target.position.set(0, 0, 12);
   sunLight.castShadow = true;
-  sunLight.shadow.mapSize.set(2048, 2048);
-  sunLight.shadow.camera.near = 10;
-  sunLight.shadow.camera.far = 180;
-  sunLight.shadow.camera.left = -36;
-  sunLight.shadow.camera.right = 36;
-  sunLight.shadow.camera.top = 38;
-  sunLight.shadow.camera.bottom = -44;
+  const maxTex = renderer ? renderer.capabilities.maxTextureSize : 4096;
+  let currentShadowSize = Math.min(4096, maxTex);
+  const shadowHalfExtent = 22;
+  sunLight.shadow.mapSize.set(currentShadowSize, currentShadowSize);
+  sunLight.shadow.radius = 3.5;
+  sunLight.shadow.camera.near = 12;
+  sunLight.shadow.camera.far = 155;
+  sunLight.shadow.camera.left = -shadowHalfExtent;
+  sunLight.shadow.camera.right = shadowHalfExtent;
+  sunLight.shadow.camera.top = shadowHalfExtent;
+  sunLight.shadow.camera.bottom = -shadowHalfExtent;
   sunLight.shadow.bias = -0.00035;
-  sunLight.shadow.normalBias = 0.028;
+  sunLight.shadow.normalBias = 0.024;
   scene.add(sunLight);
   scene.add(sunLight.target);
 
-  // Soft sky bounce + warm sunlit ground bounce keeps shadowed cobbles & props bright and readable
-  const hemiLight = new THREE.HemisphereLight(0xc6e4ff, 0xe5d3be, 1.32);
+  function updateShadowFocus(focusPos) {
+    if (!focusPos) return;
+    // Snap to shadow texel grid so soft shadows stay rock-solid with zero shimmer while running
+    const texelWorld = (shadowHalfExtent * 2) / Math.max(512, currentShadowSize);
+    const sx = Math.round((focusPos.x || 0) / texelWorld) * texelWorld;
+    const sz = Math.round((focusPos.z || 0) / texelWorld) * texelWorld;
+    sunLight.target.position.set(sx, 0, sz);
+    sunLight.position.set(sx + sunOffset.x, sunOffset.y, sz + sunOffset.z);
+    sunLight.target.updateMatrixWorld();
+  }
+
+  function stepDownShadowMap() {
+    if (currentShadowSize <= 1024) return currentShadowSize;
+    currentShadowSize = Math.max(1024, currentShadowSize >> 1);
+    sunLight.shadow.mapSize.set(currentShadowSize, currentShadowSize);
+    if (sunLight.shadow.map) {
+      sunLight.shadow.map.dispose();
+      sunLight.shadow.map = null;
+    }
+    sunLight.shadow.needsUpdate = true;
+    return currentShadowSize;
+  }
+
+  // Cool sky fill + warm sunlit ground bounce (balanced cleanly with daytime HDRI IBL)
+  const hemiLight = new THREE.HemisphereLight(0xaad6ff, 0xe0cbb0, 0.50);
   scene.add(hemiLight);
 
   // Subtle soft rim fill from behind the castle for crisp character pop
-  const fillLight = new THREE.DirectionalLight(0xd2e9ff, 0.42);
+  const fillLight = new THREE.DirectionalLight(0xcce7ff, 0.18);
   fillLight.position.set(-34, 26, -48);
   scene.add(fillLight);
 
@@ -1181,11 +1493,12 @@ export async function createWorld(scene, renderer) {
   const street = buildStreetZone(worldGroup, physics, anisotropy);
   buildRooftopArena(worldGroup, physics, layout, anisotropy);
 
-  // 4. Load Props, Distant Castle, and Re-themed map.glb Backdrop in Parallel
+  // 4. Load Daytime HDRI, Props, Distant Castle, and Re-themed map.glb Backdrop in Parallel
   const [props] = await Promise.all([
-    loadAndPlaceProps(scene, physics, layout),
-    loadDistantCastle(scene),
-    integrateMapBackdrop(scene),
+    loadAndPlaceProps(scene, physics, layout, tracker),
+    loadDistantCastle(scene, tracker),
+    integrateMapBackdrop(scene, tracker),
+    loadDaytimeHDRI(scene, renderer, tracker),
   ]);
 
   // 5. Shatter Roof Cracks & Debris System (for Dive Slam & VEX Slams!)
@@ -1379,6 +1692,7 @@ export async function createWorld(scene, renderer) {
   function update(dt, time) {
     const clampedDt = Math.min(Math.max(dt || 0, 0), 0.05);
     clouds.update(clampedDt);
+    atmosphere.update(clampedDt, time || 0);
     street.updateBunting(time || 0);
     physics.step(clampedDt);
     props.update(clampedDt, time || 0);
@@ -1434,6 +1748,9 @@ export async function createWorld(scene, renderer) {
     physics,
     props,
     sunLight,
+    updateShadowFocus,
+    stepDownShadowMap,
+    getShadowMapSize: () => currentShadowSize,
     update,
     getGroundHeight,
     constrainPosition,

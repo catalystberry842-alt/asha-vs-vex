@@ -1,4 +1,5 @@
 node_modules/
 dist/
+source/
 selftest_*.png
 .vercel/

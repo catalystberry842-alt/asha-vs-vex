@@ -1,30 +1,66 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { applyCelShading, createCelMaterial, createOutlineMesh } from './toon.js';
+import { loadWithProgress } from './assetTracker.js';
 
 const loader = new GLTFLoader();
 
-function loadGlb(url) {
-  return new Promise((resolve, reject) => {
-    loader.load(url, resolve, undefined, reject);
-  });
+function loadGlb(url, tracker, id, label) {
+  return loadWithProgress(loader, url, tracker, id, label);
 }
 
 /**
- * Prepare a loaded Tripo GLB template: apply cel-shading preserving embedded textures,
- * enable castShadow & receiveShadow on every mesh, and measure exact raw bounding box.
+ * Prepare a loaded Tripo GLB template: preserve full PBR maps (base color, normal, ORM:
+ * roughness/metalness/AO) on MeshStandardMaterial with envMapIntensity ~0.9 for HDRI
+ * reflections, enable castShadow & receiveShadow on every mesh, and measure exact Box3.
  */
-function prepareTemplate(gltfScene, targetHeight, { outline = true, outlineThickness = 0.0055 } = {}) {
+function prepareTemplate(gltfScene, targetHeight, { envMapIntensity = 0.9 } = {}) {
   gltfScene.updateMatrixWorld(true);
-  applyCelShading(gltfScene, {
-    preserveTextures: true,
-    outline,
-    outlineThickness,
-    outlineColor: 0x1e2233,
-    normalScale: 0.3,
-    rimIntensity: 0.16,
-    castShadow: true,
-    receiveShadow: true,
+
+  gltfScene.traverse((child) => {
+    if (!child.isMesh) return;
+    child.castShadow = true;
+    child.receiveShadow = true;
+
+    const srcMats = Array.isArray(child.material) ? child.material : [child.material];
+    const nextMats = srcMats.map((src) => {
+      if (!src) return src;
+      if (src.isMeshStandardMaterial) {
+        if (src.map) src.map.colorSpace = THREE.SRGBColorSpace;
+        src.color?.setHex(0xffffff);
+        src.envMapIntensity = envMapIntensity;
+        // Tripo ORM encodes roughness in G and metalness in B; if no metalnessMap is present,
+        // avoid metallic darkening on wood/terracotta surfaces.
+        if (!src.metalnessMap && src.metalness > 0.35) {
+          src.metalness = 0.08;
+        } else if (src.metalnessMap) {
+          src.metalness = Math.min(src.metalness, 0.85);
+        }
+        if (src.aoMap) {
+          src.aoMapIntensity = 0.85;
+        }
+        src.roughness = Math.max(0.35, Math.min(1.0, src.roughness || 0.85));
+        src.needsUpdate = true;
+        return src;
+      }
+
+      const std = new THREE.MeshStandardMaterial({
+        name: src.name || 'prop_pbr',
+        color: src.map ? 0xffffff : (src.color ? src.color.clone() : 0xffffff),
+        map: src.map || null,
+        normalMap: src.normalMap || null,
+        roughnessMap: src.roughnessMap || null,
+        metalnessMap: src.metalnessMap || null,
+        aoMap: src.aoMap || null,
+        aoMapIntensity: 0.85,
+        roughness: src.roughnessMap ? 0.92 : 0.72,
+        metalness: src.metalnessMap ? 0.8 : 0.1,
+        envMapIntensity,
+      });
+      if (std.map) std.map.colorSpace = THREE.SRGBColorSpace;
+      return std;
+    });
+    child.material = Array.isArray(child.material) ? nextMats : nextMats[0];
   });
 
   const rawBox = new THREE.Box3().setFromObject(gltfScene);
@@ -279,7 +315,7 @@ function createLampPostMesh(sharedMats) {
  * Load all Tripo GLB props + construct styled cel-shaded primitives, attach cannon-es colliders,
  * and place them along the Street Zone alley & Rooftop Arena perimeter (never blocking fighting lanes).
  */
-export async function loadAndPlaceProps(scene, physics, layout) {
+export async function loadAndPlaceProps(scene, physics, layout, tracker = null) {
   const propsGroup = new THREE.Group();
   propsGroup.name = 'world_props';
   scene.add(propsGroup);
@@ -289,30 +325,30 @@ export async function loadAndPlaceProps(scene, physics, layout) {
   const crates = [];
   const plankDebris = [];
 
-  // Shared cel-shaded materials for procedural props & flying crate planks
+  // Shared PBR materials for procedural props & flying crate planks (catch HDRI reflections cleanly)
   const sharedMats = {
-    copperBody: createCelMaterial(null, { color: 0xb6673a, preserveTextures: false, rimIntensity: 0.22 }),
-    patinaBand: createCelMaterial(null, { color: 0x4ca38d, preserveTextures: false, rimIntensity: 0.20 }),
-    copperRim: createCelMaterial(null, { color: 0x8a4c28, preserveTextures: false, rimIntensity: 0.18 }),
-    crateInner: createCelMaterial(null, { color: 0xb88148, preserveTextures: false, rimIntensity: 0.14 }),
-    crateFrame: createCelMaterial(null, { color: 0x7c4f28, preserveTextures: false, rimIntensity: 0.16 }),
-    lampIron: createCelMaterial(null, { color: 0x2d3a4b, preserveTextures: false, rimIntensity: 0.22 }),
-    lampGlow: new THREE.MeshBasicMaterial({ color: 0xffe69c }),
+    copperBody: new THREE.MeshStandardMaterial({ color: 0xb8683b, roughness: 0.38, metalness: 0.72, envMapIntensity: 0.95 }),
+    patinaBand: new THREE.MeshStandardMaterial({ color: 0x4ca38d, roughness: 0.64, metalness: 0.25, envMapIntensity: 0.85 }),
+    copperRim: new THREE.MeshStandardMaterial({ color: 0x8f502b, roughness: 0.32, metalness: 0.80, envMapIntensity: 0.95 }),
+    crateInner: new THREE.MeshStandardMaterial({ color: 0xb88148, roughness: 0.82, metalness: 0.04, envMapIntensity: 0.82 }),
+    crateFrame: new THREE.MeshStandardMaterial({ color: 0x7c4f28, roughness: 0.85, metalness: 0.04, envMapIntensity: 0.82 }),
+    lampIron: new THREE.MeshStandardMaterial({ color: 0x2d3a4b, roughness: 0.42, metalness: 0.72, envMapIntensity: 0.95 }),
+    lampGlow: new THREE.MeshBasicMaterial({ color: new THREE.Color(1.4, 1.25, 0.72) }),
   };
 
   const plankGeom = new THREE.BoxGeometry(0.72, 0.11, 0.05);
 
-  // Load Tripo prop GLBs concurrently with clean fallbacks
+  // Load Tripo prop GLBs concurrently with clean fallbacks and byte progress tracking
   const [flowerGltf, barrelGltf, stallGltf] = await Promise.all([
-    loadGlb('./assets/props/prop_flower_box.glb').catch((err) => {
+    loadGlb('./assets/props/prop_flower_box.glb', tracker, 'prop_flower_box', 'Loading street props...').catch((err) => {
       console.warn('[props] prop_flower_box.glb fallback:', err);
       return null;
     }),
-    loadGlb('./assets/props/prop_barrel.glb').catch((err) => {
+    loadGlb('./assets/props/prop_barrel.glb', tracker, 'prop_barrel', 'Loading street props...').catch((err) => {
       console.warn('[props] prop_barrel.glb fallback:', err);
       return null;
     }),
-    loadGlb('./assets/props/prop_market_stall.glb').catch((err) => {
+    loadGlb('./assets/props/prop_market_stall.glb', tracker, 'prop_market_stall', 'Loading street props...').catch((err) => {
       console.warn('[props] prop_market_stall.glb fallback:', err);
       return null;
     }),

@@ -58,24 +58,27 @@ export class CameraAndCinematics {
 
     // Gameplay orbit state (yaw = direction camera looks from behind player; Math.PI faces -Z North)
     this.yaw = Math.PI;
-    this.pitch = 0.22;
+    this.pitch = 0.16;
     this.minPitch = -0.26;
     this.maxPitch = 0.88;
     this.sensitivityX = 0.0026;
     this.sensitivityY = 0.0022;
 
-    // Distances & FOV
-    this.baseDistance = 4.4;
-    this.combatDistance = 6.6;
-    this.currentDistance = 4.4;
+    // Distances, shoulder offset & FOV (ASHA fills ~42-48% of frame height from behind-and-above)
+    this.baseDistance = 3.55;
+    this.crowdExtraDistance = 1.2;
+    this.bossDistance = 5.6;
+    this.combatDistance = 4.75;
+    this.shoulderOffset = 0.35;
+    this.currentDistance = 3.55;
     this.baseFov = 58;
     this.sprintFov = 68;
     this.currentFov = 58;
     this.currentRoll = 0;
 
     // Smoothed camera vectors
-    this.currentPos = new THREE.Vector3(0, 2.5, -5);
-    this.currentLookAt = new THREE.Vector3(0, 1.3, 0);
+    this.currentPos = new THREE.Vector3(0.35, 1.85, 26.0);
+    this.currentLookAt = new THREE.Vector3(0.22, 1.3, 22.5);
     this._initialized = false;
 
     // Trauma-based screen shake
@@ -133,26 +136,33 @@ export class CameraAndCinematics {
     if (!player) return;
     const facing = getEntityYaw(player);
     this.yaw = facing;
-    this.pitch = 0.24;
+    this.pitch = 0.16;
   }
 
   reset(player) {
     this.cancelCinematic();
     this.trauma = 0;
+    this.currentDistance = this.baseDistance;
     this.currentFov = this.baseFov;
     this.currentRoll = 0;
     this.camera.fov = this.baseFov;
     this.camera.updateProjectionMatrix();
     if (player) {
       this.yaw = getEntityYaw(player);
-      this.pitch = 0.22;
+      this.pitch = 0.16;
       const p = getEntityPos(player, this._vA);
+      const rightX = -Math.cos(this.yaw);
+      const rightZ = Math.sin(this.yaw);
       this.currentPos.set(
-        p.x - Math.sin(this.yaw) * this.baseDistance,
-        p.y + 2.0,
-        p.z - Math.cos(this.yaw) * this.baseDistance
+        p.x - Math.sin(this.yaw) * this.baseDistance + rightX * this.shoulderOffset,
+        p.y + 1.85,
+        p.z - Math.cos(this.yaw) * this.baseDistance + rightZ * this.shoulderOffset
       );
-      this.currentLookAt.set(p.x, p.y + 1.4, p.z);
+      this.currentLookAt.set(
+        p.x + rightX * (this.shoulderOffset * 0.55),
+        p.y + 1.30,
+        p.z + rightZ * (this.shoulderOffset * 0.55)
+      );
       this._initialized = true;
     } else {
       this._initialized = false;
@@ -172,7 +182,8 @@ export class CameraAndCinematics {
     this.hud?.showSunriseTitle?.(false);
     this.post?.setSpecialGrade?.(0);
     this.post?.setSpeedLines?.(0, 0xffffff);
-    this.post?.setBloomStrength?.(0.28);
+    this.post?.setBloomStrength?.(0.50);
+    this.post?.setCinematicDof?.(false);
     if (cin.asha?.setGlowingEyes) cin.asha.setGlowingEyes(false);
   }
 
@@ -207,7 +218,7 @@ export class CameraAndCinematics {
     this.cinematic = {
       type: 'vex_arrival',
       t: 0,
-      duration: 4.55,
+      duration: 4.85,
       asha,
       vex,
       ashaPos,
@@ -218,6 +229,7 @@ export class CameraAndCinematics {
       landed: false,
       roared: false,
       titleShown: false,
+      titleAuraRefreshed: false,
       titleHidden: false,
       onComplete,
     };
@@ -258,7 +270,7 @@ export class CameraAndCinematics {
     this.hud?.showSunriseTitle?.(true);
     this.post?.setSpecialGrade?.(0.65);
     this.post?.setSpeedLines?.(0.55, 0xffd24c);
-    this.post?.setBloomStrength?.(0.36);
+    this.post?.setBloomStrength?.(0.48);
     this.audio?.playFireDragon?.();
     this.addShake(0.35);
 
@@ -284,7 +296,6 @@ export class CameraAndCinematics {
     c.t += dt;
     const t = c.t;
 
-    // Keep live ground positions updated if needed
     const vexBase = c.vexGroundPos;
     const ashaPos = getEntityPos(c.asha, this._vA);
 
@@ -294,7 +305,6 @@ export class CameraAndCinematics {
       const fallY = THREE.MathUtils.lerp(c.dropStartY, vexBase.y, p * p * p);
       setEntityPosY(c.vex, fallY);
 
-      // Dramatic low-angle shot looking past ASHA up toward plummeting VEX
       this._desiredPos
         .copy(ashaPos)
         .addScaledVector(c.axis, -3.6)
@@ -307,8 +317,8 @@ export class CameraAndCinematics {
       this.currentPos.lerp(this._desiredPos, Math.min(1, dt * 10));
       this.currentLookAt.lerp(this._desiredLook, Math.min(1, dt * 12));
       this.currentFov = THREE.MathUtils.lerp(this.currentFov, 54, dt * 8);
-    } else if (t < 1.35) {
-      // SLAM LANDING at t = 0.65s (Frame 21–22!)
+    } else if (t < 1.30) {
+      // SLAM LANDING at t = 0.65s (Frame 21–22)
       setEntityPosY(c.vex, vexBase.y);
       if (!c.landed) {
         c.landed = true;
@@ -316,11 +326,10 @@ export class CameraAndCinematics {
         this.audio?.playSlam?.();
         this.addShake(0.75);
         this.post?.setHitChromatic?.(0.35);
-        triggerFighterClip(c.vex, 'knocked_down'); // crouch / impact brace pose briefly
+        triggerFighterClip(c.vex, 'knocked_down');
       }
 
-      // Low-angle heroic push-in on crouching massive VEX (Frame 22!)
-      const p = (t - 0.65) / 0.7;
+      const p = (t - 0.65) / 0.65;
       const dist = THREE.MathUtils.lerp(6.4, 4.9, p);
       this._desiredPos
         .copy(vexBase)
@@ -332,64 +341,77 @@ export class CameraAndCinematics {
       this.currentPos.lerp(this._desiredPos, Math.min(1, dt * 9));
       this.currentLookAt.lerp(this._desiredLook, Math.min(1, dt * 10));
       this.currentFov = THREE.MathUtils.lerp(this.currentFov, 50, dt * 7);
-    } else if (t < 3.85) {
-      // Phase 2 & 3 (1.35 -> 3.85s): VEX rises, plays mutant_roaring + crisp neon-green aura + "VEX" title card! (Frames 23–24)
+    } else if (t < 2.15) {
+      // Phase 2 (1.30 -> 2.15s): Green slam roar + deliberate ~0.55 s unobstructed close-up hold on VEX's face BEFORE "VEX" title card!
       setEntityPosY(c.vex, vexBase.y);
       if (!c.roared) {
         c.roared = true;
         triggerFighterClip(c.vex, 'mutant_roaring');
         this.audio?.playVexRoar?.();
-        this.vfx?.spawnVexAura?.(vexBase, 1.35);
-        this.post?.setBloomStrength?.(0.38);
-        this.post?.setSpeedLines?.(0.28, 0x3be820);
-        this.addShake(0.48);
+        this.vfx?.spawnShockwave?.(vexBase.x, vexBase.y, vexBase.z, true);
+        this.post?.setBloomStrength?.(0.46);
+        this.post?.setSpeedLines?.(0.22, 0x3be820);
+        this.addShake(0.45);
       }
 
-      if (!c.titleShown && t >= 1.75) {
+      // Close three-quarter face & visor hold (~0.55 s steady beat before title card slams in)
+      this._desiredPos
+        .copy(vexBase)
+        .addScaledVector(c.axis, -4.15)
+        .addScaledVector(c.right, 0.55)
+        .add(new THREE.Vector3(0, 2.02, 0));
+      this._desiredLook.copy(vexBase).add(new THREE.Vector3(0, 2.22, 0));
+
+      this.currentPos.lerp(this._desiredPos, Math.min(1, dt * 10));
+      this.currentLookAt.lerp(this._desiredLook, Math.min(1, dt * 11));
+      this.currentFov = THREE.MathUtils.lerp(this.currentFov, 42, dt * 7);
+    } else if (t < 4.10) {
+      // Phase 3 (2.15 -> 4.10s): Slam jagged brush "VEX" title card with exploding green aura!
+      setEntityPosY(c.vex, vexBase.y);
+      if (!c.titleShown) {
         c.titleShown = true;
         this.hud?.showVexTitle?.(true);
         this.vfx?.spawnVexAura?.(vexBase, 1.5);
+        this.post?.setSpeedLines?.(0.32, 0x3be820);
         this.addShake(0.55);
       }
 
-      if (!c.titleAuraRefreshed && t >= 2.45) {
+      if (!c.titleAuraRefreshed && t >= 2.95) {
         c.titleAuraRefreshed = true;
         this.vfx?.spawnVexAura?.(vexBase, 1.55);
       }
 
-      // Subtle intense dramatic push-orbit framing VEX's roaring torso & neon-green chest core
-      const p = (t - 1.35) / 2.5;
-      const orbitAng = (p - 0.5) * 0.28;
-      const dist = THREE.MathUtils.lerp(5.4, 4.9, p);
+      const p = (t - 2.15) / 1.95;
+      const orbitAng = (p - 0.5) * 0.24;
+      const dist = THREE.MathUtils.lerp(5.2, 5.0, p);
       const offsetDir = c.axis.clone().negate().applyAxisAngle(new THREE.Vector3(0, 1, 0), orbitAng);
       this._desiredPos
         .copy(vexBase)
         .addScaledVector(offsetDir, dist)
-        .add(new THREE.Vector3(0, 1.4 + p * 0.3, 0));
+        .add(new THREE.Vector3(0, 1.45 + p * 0.25, 0));
       this._desiredLook.copy(vexBase).add(new THREE.Vector3(0, 2.05, 0));
 
-      this.currentPos.lerp(this._desiredPos, Math.min(1, dt * 7));
+      this.currentPos.lerp(this._desiredPos, Math.min(1, dt * 7.5));
       this.currentLookAt.lerp(this._desiredLook, Math.min(1, dt * 9));
-      this.currentFov = THREE.MathUtils.lerp(this.currentFov, 48, dt * 5);
+      this.currentFov = THREE.MathUtils.lerp(this.currentFov, 48, dt * 6);
     } else {
-      // Phase 4 (3.85 -> 4.55s): Dismiss title card, pulse neon-green speed lines, snap back behind ASHA facing VEX
+      // Phase 4 (4.10 -> 4.85s): Dismiss title card, pulse neon-green speed lines, snap back behind ASHA facing VEX
       if (!c.titleHidden) {
         c.titleHidden = true;
         this.hud?.showVexTitle?.(false);
         this.post?.setSpeedLines?.(0.65, 0x3be820);
-        this.post?.setBloomStrength?.(0.32);
+        this.post?.setBloomStrength?.(0.42);
       }
 
-      // Align gameplay yaw so ASHA faces VEX cleanly when control resumes
       const combatYaw = Math.atan2(c.axis.x, c.axis.z);
       this.yaw = combatYaw;
-      this.pitch = 0.24;
+      this.pitch = 0.16;
 
       this._desiredPos
         .copy(ashaPos)
-        .addScaledVector(c.axis, -this.combatDistance)
-        .add(new THREE.Vector3(0, 2.6, 0));
-      this._desiredLook.copy(ashaPos).lerp(vexBase, 0.35).add(new THREE.Vector3(0, 1.5, 0));
+        .addScaledVector(c.axis, -this.bossDistance)
+        .add(new THREE.Vector3(0, 2.35, 0));
+      this._desiredLook.copy(ashaPos).lerp(vexBase, 0.35).add(new THREE.Vector3(0, 1.65, 0));
 
       this.currentPos.lerp(this._desiredPos, Math.min(1, dt * 8));
       this.currentLookAt.lerp(this._desiredLook, Math.min(1, dt * 10));
@@ -399,11 +421,16 @@ export class CameraAndCinematics {
     this._clampGround(this.currentPos, world);
     this._applyCameraPose(dt);
 
+    // Subtle cinematic Depth of Field focused on VEX (disabled automatically on MEDIUM quality)
+    const dofFocus = this.camera.position.distanceTo(this.currentLookAt);
+    this.post?.setCinematicDof?.(t < 4.10, dofFocus);
+
     if (t >= c.duration) {
       this.cinematic = null;
       this.hud?.showVexTitle?.(false);
       this.post?.setSpeedLines?.(0, 0x4dff2a);
-      this.post?.setBloomStrength?.(0.28);
+      this.post?.setBloomStrength?.(0.50);
+      this.post?.setCinematicDof?.(false);
       c.onComplete?.();
     }
   }
@@ -498,6 +525,9 @@ export class CameraAndCinematics {
     this._clampGround(this.currentPos, world);
     this._applyCameraPose(dt);
 
+    const dofFocus = this.camera.position.distanceTo(this.currentLookAt);
+    this.post?.setCinematicDof?.(t < 3.35, dofFocus);
+
     if (t >= c.duration) {
       if (c.asha?.setGlowingEyes) c.asha.setGlowingEyes(false);
       this.cinematic = null;
@@ -505,7 +535,8 @@ export class CameraAndCinematics {
       this.hud?.showSunriseTitle?.(false);
       this.post?.setSpecialGrade?.(0);
       this.post?.setSpeedLines?.(0, 0xffffff);
-      this.post?.setBloomStrength?.(0.28);
+      this.post?.setBloomStrength?.(0.50);
+      this.post?.setCinematicDof?.(false);
       c.onComplete?.();
     }
   }
@@ -551,7 +582,7 @@ export class CameraAndCinematics {
   /**
    * Main per-frame update. Handles active cinematics or smooth third-person action gameplay camera.
    */
-  update(dt, player, lockTarget = null, world = null) {
+  update(dt, player, lockTarget = null, world = null, enemies = null) {
     const safeDt = Math.min(Math.max(dt || 0.016, 0.001), 0.05);
 
     if (this.cinematic) {
@@ -571,15 +602,23 @@ export class CameraAndCinematics {
       if (Number.isFinite(h)) groundY = h;
     }
 
-    // Detect combat / rooftop / airborne / sprinting context for dynamic framing
+    // Detect combat / crowd / boss / airborne / sprinting context for dynamic framing
     const hasTarget = !!(lockTarget && lockTarget.alive !== false && (lockTarget.hp === undefined || lockTarget.hp > 0));
     const tPos = hasTarget ? getEntityPos(lockTarget, this._vB) : null;
     const targetDist = hasTarget ? pPos.distanceTo(tPos) : 999;
+    const isBossFight = !!(hasTarget && (lockTarget.role === 'vex' || (lockTarget.height || 0) >= 2.8));
 
-    const isOnRooftop = !!(
-      world?.layout?.rooftopCenter &&
-      pPos.distanceTo(world.layout.rooftopCenter) <= (world.layout.rooftopRadius || 22) + 4
-    );
+    // Count nearby active enemies within 6 m on rooftop so we widen +1.2 m only when surrounded by 2+
+    let nearbyEnemies = 0;
+    if (Array.isArray(enemies)) {
+      for (let i = 0; i < enemies.length; i++) {
+        const e = enemies[i];
+        if (!e || e.alive === false || e.isAlive === false || (e.hp !== undefined && e.hp <= 0)) continue;
+        if (e.visible === false || (e.root && !e.root.visible)) continue;
+        const ep = getEntityPos(e, this._vE);
+        if (pPos.distanceTo(ep) <= 6.0) nearbyEnemies++;
+      }
+    }
 
     const playerAirHeight = Math.max(0, pPos.y - groundY);
     const targetAirHeight = hasTarget ? Math.max(0, tPos.y - groundY) : 0;
@@ -596,24 +635,23 @@ export class CameraAndCinematics {
     if (hasTarget && targetDist > 0.8 && targetDist < 16) {
       const toTargetYaw = Math.atan2(tPos.x - pPos.x, tPos.z - pPos.z);
       const diff = shortestAngleDiff(this.yaw, toTargetYaw);
-      // Softly nudge camera toward enemy when far off-angle during active fight
       if (Math.abs(diff) > 0.45) {
         this.yaw += diff * Math.min(1, safeDt * 1.15);
       }
     }
 
-    // Dynamic distance: tighter in Street Alley (Row 1), wider pull-back on Rooftop / Combat (Rows 2–3)
+    // Tight third-person follow (3.55 m); widen +1.2 m only when 2+ enemies are within 6 m;
+    // in the boss fight pull back cleanly so 3.2 m VEX stays fully in frame!
     let desiredDist = this.baseDistance;
-    if (isOnRooftop || hasTarget) {
-      desiredDist = this.combatDistance;
-      if (hasTarget && targetDist < 12) {
-        desiredDist = THREE.MathUtils.clamp(5.8 + targetDist * 0.28, 5.8, 8.2);
-      }
+    if (isBossFight) {
+      desiredDist = THREE.MathUtils.clamp(5.2 + Math.min(targetDist, 8) * 0.22, 5.2, 6.9);
+    } else if (nearbyEnemies >= 2) {
+      desiredDist = this.baseDistance + this.crowdExtraDistance; // ~4.75 m
     }
     if (isAirCombat) {
-      desiredDist += Math.min(1.6, maxAirHeight * 0.38);
+      desiredDist += Math.min(1.5, maxAirHeight * 0.36);
     }
-    this.currentDistance = THREE.MathUtils.lerp(this.currentDistance, desiredDist, Math.min(1, safeDt * 4.5));
+    this.currentDistance = THREE.MathUtils.lerp(this.currentDistance, desiredDist, Math.min(1, safeDt * 4.2));
 
     // Sprint FOV kick (58 -> 68 deg) + air combat punch
     let targetFov = isSprinting ? this.sprintFov : this.baseFov;
@@ -624,31 +662,41 @@ export class CameraAndCinematics {
     const desiredRoll = isAirCombat ? Math.sin(this.yaw) * 0.032 : 0;
     this.currentRoll = THREE.MathUtils.lerp(this.currentRoll, desiredRoll, Math.min(1, safeDt * 5.0));
 
-    // Effective pitch dips slightly upward during air launches so skyborne thugs stay framed (Frame 16–18!)
+    // Effective pitch dips slightly upward during air launches or close boss clash
+    const bossPitchAdj = isBossFight ? 0.05 : 0;
     const effectivePitch = THREE.MathUtils.clamp(
-      this.pitch - (isAirCombat ? Math.min(0.24, maxAirHeight * 0.065) : 0),
+      this.pitch - bossPitchAdj - (isAirCombat ? Math.min(0.24, maxAirHeight * 0.065) : 0),
       -0.34,
       0.85
     );
 
-    // Compute orbital camera offset behind yaw
+    // Compute orbital camera offset behind yaw + subtle right-shoulder offset (~0.35 m)
     const horizDist = Math.cos(effectivePitch) * this.currentDistance;
     const vertDist = Math.sin(effectivePitch) * this.currentDistance;
+    const rightX = -Math.cos(this.yaw);
+    const rightZ = Math.sin(this.yaw);
+    const shoulder = isBossFight ? this.shoulderOffset * 0.6 : this.shoulderOffset;
 
-    // Look target: ASHA's upper torso, softly biased toward locked enemy and lifted during air juggles
-    this._desiredLook.set(pPos.x, pPos.y + 1.48, pPos.z);
-    if (hasTarget && targetDist < 14) {
-      const bias = isAirCombat ? 0.36 : 0.24;
-      this._desiredLook.lerp(this._vD.set(tPos.x, tPos.y + 1.35, tPos.z), bias);
+    // Look at ASHA's chest/upper back (~1.30 m), softly biased toward locked target / tall VEX
+    this._desiredLook.set(
+      pPos.x + rightX * (shoulder * 0.55),
+      pPos.y + 1.30,
+      pPos.z + rightZ * (shoulder * 0.55)
+    );
+    if (hasTarget && targetDist < 15) {
+      const bias = isBossFight ? 0.34 : (isAirCombat ? 0.36 : 0.20);
+      const targetLookY = isBossFight ? tPos.y + 1.95 : tPos.y + 1.30;
+      this._desiredLook.lerp(this._vD.set(tPos.x, targetLookY, tPos.z), bias);
     }
     if (isAirCombat) {
       this._desiredLook.y += Math.min(1.2, maxAirHeight * 0.25);
     }
 
+    // Height stays around 1.75–2.0 m behind ASHA in normal stance
     this._desiredPos.set(
-      this._desiredLook.x - Math.sin(this.yaw) * horizDist,
-      this._desiredLook.y + vertDist + 0.35,
-      this._desiredLook.z - Math.cos(this.yaw) * horizDist
+      pPos.x - Math.sin(this.yaw) * horizDist + rightX * shoulder,
+      pPos.y + 1.30 + vertDist + (isBossFight ? 0.55 : 0.12),
+      pPos.z - Math.cos(this.yaw) * horizDist + rightZ * shoulder
     );
 
     // Clamp above ground/rooftop cleanly so camera never clips underground

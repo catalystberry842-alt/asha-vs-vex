@@ -88,6 +88,11 @@
       <span class="prompt-text">SUNRISE FINALE READY!</span>
     </div>
 
+    <!-- One-Time 3s First-Run Controls Hint (persisted via localStorage) -->
+    <div id="first-run-hint" class="first-run-hint" aria-live="polite">
+      LMB punch &nbsp;|&nbsp; RMB kick &nbsp;|&nbsp; E gauntlet &nbsp;|&nbsp; Q block &nbsp;|&nbsp; CTRL dodge &nbsp;|&nbsp; F finale when charged
+    </div>
+
     <!-- Bottom-Right: Circular Grey Minimap with White Paths & Crisp 'N' Compass -->
     <div id="minimap-wrap" class="minimap-wrap">
       <div class="minimap-north" aria-hidden="true">N</div>
@@ -331,6 +336,7 @@
         <div class="ctrl-item"><kbd>CTRL / C</kbd><span>Dodge</span></div>
         <div class="ctrl-item ctrl-special"><kbd>F</kbd><span>Sunrise Finale</span></div>
       </div>
+      <div id="pause-quality-line" class="pause-quality-line">Q: HIGH</div>
       <div class="modal-actions">
         <button id="btn-resume" class="btn-anime btn-primary" type="button">RESUME</button>
         <button id="btn-pause-restart" class="btn-anime btn-secondary" type="button">RESTART</button>

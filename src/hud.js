@@ -54,6 +54,7 @@ export class HUD {
 
     // Contextual prompts & banners
     this.specialPrompt = document.getElementById('special-prompt');
+    this.firstRunHint = document.getElementById('first-run-hint');
     this.combatBanner = document.getElementById('combat-banner');
     this.combatBannerText = document.getElementById('combat-banner-text');
     this.muteLabel = document.getElementById('mute-label');
@@ -81,6 +82,7 @@ export class HUD {
     this.btnPlay = document.getElementById('btn-play');
 
     this.pauseScreen = document.getElementById('pause-screen');
+    this.pauseQualityLine = document.getElementById('pause-quality-line');
     this.btnResume = document.getElementById('btn-resume');
     this.btnPauseRestart = document.getElementById('btn-pause-restart');
 
@@ -157,6 +159,35 @@ export class HUD {
     if (this.muteLabel) {
       this.muteLabel.textContent = muted ? 'MUTED' : 'SFX ON';
     }
+  }
+
+  setQualityLabel(tier = 'HIGH') {
+    if (this.pauseQualityLine) {
+      this.pauseQualityLine.textContent = `Q: ${tier}`;
+    }
+  }
+
+  showFirstRunHintOnce() {
+    if (!this.firstRunHint) return;
+    const key = 'underbridge_first_run_hint_v1';
+    try {
+      if (window.localStorage && window.localStorage.getItem(key) === '1') {
+        return;
+      }
+      if (window.localStorage) {
+        window.localStorage.setItem(key, '1');
+      }
+    } catch {
+      // Ignore storage access errors in restricted contexts
+    }
+    if (this._firstRunHintTimeout) {
+      clearTimeout(this._firstRunHintTimeout);
+    }
+    this.firstRunHint.classList.add('visible');
+    this._firstRunHintTimeout = setTimeout(() => {
+      this.firstRunHint?.classList.remove('visible');
+      this._firstRunHintTimeout = null;
+    }, 3000);
   }
 
   // ─── Required Public API ──────────────────────────────────────────────────

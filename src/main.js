@@ -9,6 +9,7 @@ import { CameraAndCinematics } from './cinematics.js';
 import { HUD } from './hud.js';
 import { SoundEngine } from './audio.js';
 import { InputController } from './controls.js';
+import { ByteProgressTracker } from './assetTracker.js';
 
 // =============================================================================
 // DESKTOP PC MAX-GRAPHICS RENDERER, SCENE & CAMERA
@@ -24,7 +25,7 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.06;
+renderer.toneMappingExposure = 1.04;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.setSize(window.innerWidth, window.innerHeight, false);
 
@@ -60,6 +61,61 @@ let lastFrameMs = performance.now();
 let pendingRecenter = false;
 let sprintLineBlend = 0;
 
+// Automatic frame-rate protection (one-way quality drop if avg frame time > 20ms for 3s)
+let qualityTier = 'HIGH';
+let currentDprCap = Math.min(window.devicePixelRatio || 1, 2);
+let slowAccumSec = 0;
+let slowFrames = 0;
+let slowFrameMsSum = 0;
+let shadowSteppedDown = false;
+
+function monitorFrameBudget(rawFrameMs) {
+  if (appMode !== 'playing') {
+    slowAccumSec = 0;
+    slowFrames = 0;
+    slowFrameMsSum = 0;
+    return;
+  }
+  // Ignore tab-switch spikes > 250ms
+  if (rawFrameMs <= 0 || rawFrameMs > 250) return;
+
+  slowAccumSec += rawFrameMs * 0.001;
+  slowFrames++;
+  slowFrameMsSum += rawFrameMs;
+
+  if (slowAccumSec >= 3.0) {
+    const avgMs = slowFrameMsSum / Math.max(1, slowFrames);
+    slowAccumSec = 0;
+    slowFrames = 0;
+    slowFrameMsSum = 0;
+
+    if (avgMs > 20.0) {
+      let changed = false;
+      if (qualityTier !== 'MEDIUM') {
+        qualityTier = 'MEDIUM';
+        post.setQualityTier('MEDIUM');
+        hud.setQualityLabel('MEDIUM');
+        changed = true;
+      }
+      if (currentDprCap > 1.0) {
+        currentDprCap = Math.max(1.0, Math.round((currentDprCap - 0.25) * 100) / 100);
+        post.setPixelRatioCap(currentDprCap);
+        changed = true;
+      }
+      if (!shadowSteppedDown && world?.stepDownShadowMap) {
+        world.stepDownShadowMap();
+        shadowSteppedDown = true;
+        changed = true;
+      }
+      if (changed) {
+        console.info(
+          `[Quality] Dropped to ${qualityTier} (dprCap=${currentDprCap}, shadow=${world?.getShadowMapSize?.() || 'n/a'}) after avg ${avgMs.toFixed(1)}ms`
+        );
+      }
+    }
+  }
+}
+
 // Reusable scratch vectors (zero per-frame allocations)
 const _moveWorld = new THREE.Vector3();
 const _titleLook = new THREE.Vector3();
@@ -90,6 +146,7 @@ function startGame() {
   if (!combat || !player) return;
   audio.init();
   restartGame();
+  hud.showFirstRunHintOnce();
   // Attempt pointer lock on the play-button click gesture (graceful no-op if blocked)
   input?.requestPointerLock();
 }
@@ -104,7 +161,8 @@ function restartGame() {
   post.setHitChromatic(0);
   post.setSpeedLines(0, 0xffffff);
   post.setSpecialGrade(0);
-  post.setBloomStrength(0.28);
+  post.setBloomStrength(0.50);
+  post.setCinematicDof(false);
   sprintLineBlend = 0;
   pendingRecenter = false;
 
@@ -260,13 +318,16 @@ function processGameplayInput(dt) {
 function animate(nowMs) {
   requestAnimationFrame(animate);
 
-  const rawDt = (nowMs - lastFrameMs) * 0.001;
+  const rawMs = nowMs - lastFrameMs;
+  const rawDt = rawMs * 0.001;
   lastFrameMs = nowMs;
   const dt = Math.min(Math.max(rawDt || 0.016, 0.001), 0.05);
 
   if (appMode === 'loading') {
     return;
   }
+
+  monitorFrameBudget(rawMs);
 
   input?.update(dt);
 
@@ -331,17 +392,29 @@ function animate(nowMs) {
 
   // Keep world clouds/bunting/debris alive (slow slightly during hit-stop for heavy impact feel)
   world.update(hitStopped ? dt * 0.15 : dt, elapsedTime);
+  if (player) {
+    world.updateShadowFocus(player.position);
+  }
 
   // VFX and camera/cinematics ALWAYS run at full dt so hit flashes & camera shake stay snappy!
   vfx.update(dt);
 
+  const activeEnemies = combat.getActiveEnemies();
   const lockTarget =
     combat.lockedTarget && combat.lockedTarget.isAlive
       ? combat.lockedTarget
       : combat.phase === 'vex_boss' && vex && vex.isAlive
         ? vex
         : null;
-  cinematics.update(dt, player, lockTarget, world);
+  cinematics.update(dt, player, lockTarget, world, activeEnemies);
+
+  // Skip outline pass for thugs farther than 25 m from the camera
+  const outlineCutoffSq = 25 * 25;
+  for (let i = 0; i < thugs.length; i++) {
+    const thug = thugs[i];
+    if (!thug) continue;
+    thug.setOutlinesVisible(thug.position.distanceToSquared(camera.position) <= outlineCutoffSq);
+  }
 
   // Update storyboard HUD
   const hudState = combat.getHudState();
@@ -570,18 +643,30 @@ function installDebugHook() {
 // =============================================================================
 async function init() {
   try {
-    hud.setLoading(5, 'Initializing desktop graphics pipeline...');
+    hud.setLoading(3, 'Initializing desktop graphics pipeline...');
 
-    hud.setLoading(12, 'Building sunlit Street Zone, Rooftop Arena & props...');
-    world = await createWorld(scene, renderer);
-
-    hud.setLoading(36, 'Loading ASHA & VEX Mixamo rigs & animations...');
-    const charAssets = await loadCharacterAssets((progress, label) => {
-      const pct = 36 + Math.max(0, Math.min(1, progress || 0)) * 54;
-      hud.setLoading(pct, label || 'Loading character animations...');
+    const tracker = new ByteProgressTracker((pct, label) => {
+      hud.setLoading(4 + pct * 0.90, label);
     });
+    // Seed initial byte estimates so percentage stays smooth before Content-Length headers arrive
+    tracker.register('asha_model', 1_420_000, 'Loading ASHA model...');
+    tracker.register('asha_clips', 666_000, 'Loading ASHA animations...');
+    tracker.register('vex_model', 1_360_000, 'Loading VEX model...');
+    tracker.register('vex_clips', 916_000, 'Loading VEX animations...');
+    tracker.register('prop_flower_box', 1_080_000, 'Loading street props...');
+    tracker.register('prop_barrel', 806_000, 'Loading street props...');
+    tracker.register('prop_market_stall', 1_000_000, 'Loading street props...');
+    tracker.register('prop_castle', 606_000, 'Loading distant castle...');
+    tracker.register('map_glb', 2_850_000, 'Loading city backdrop...');
+    tracker.register('sky_hdri', 5_450_000, 'Loading daytime sky lighting...');
 
-    hud.setLoading(92, 'Instantiating ASHA, rooftop thugs & VEX boss...');
+    const [loadedWorld, charAssets] = await Promise.all([
+      createWorld(scene, renderer, tracker),
+      loadCharacterAssets(tracker),
+    ]);
+    world = loadedWorld;
+
+    hud.setLoading(95, 'Instantiating ASHA, rooftop thugs & VEX boss...');
     player = new Fighter(charAssets.createAshaInstance(), {
       id: 'asha',
       name: 'ASHA',

@@ -3,6 +3,7 @@ import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { applyCelShading, createCelMaterial, createOutlineMesh } from './toon.js';
+import { fetchJsonWithProgress, loadWithProgress } from './assetTracker.js';
 
 export const ASHA_MOVES = [
   'fighting_idle',
@@ -104,9 +105,50 @@ function loadFbx(loader, url) {
 }
 
 /**
- * Load base FBX mesh + all individual Mixamo animation FBXs for a character,
- * keeping embedded 4K textures on the base mesh and immediately disposing all
- * duplicate clip-file meshes.
+ * Fast optimized loader: loads ONE character model GLB (mesh + skeleton + 2K WebP textures)
+ * and ONE compact AnimationClip JSON bundle (parsed via THREE.AnimationClip.parse).
+ */
+async function loadCharacterGlbBundle(gltfLoader, prefix, moves, tracker) {
+  const modelUrl = `./assets/chars/${prefix}_model.glb`;
+  const clipsUrl = `./assets/chars/${prefix}_clips.json`;
+  const upper = prefix.toUpperCase();
+
+  const [gltf, clipsJson] = await Promise.all([
+    loadWithProgress(gltfLoader, modelUrl, tracker, `${prefix}_model`, `Loading ${upper} model...`),
+    fetchJsonWithProgress(clipsUrl, tracker, `${prefix}_clips`, `Loading ${upper} animations...`),
+  ]);
+
+  const baseModel = gltf.scene;
+  baseModel.updateMatrixWorld(true);
+
+  const clips = {};
+  for (const move of moves) {
+    const rawClip = clipsJson[move];
+    if (!rawClip) {
+      console.warn(`[characterLoader] Missing clip "${move}" in ${clipsUrl}`);
+      continue;
+    }
+    const parsed = THREE.AnimationClip.parse(rawClip);
+    parsed.name = move;
+    clips[move] = lockHipsXZToFrameZero(parsed);
+  }
+
+  baseModel.updateMatrixWorld(true);
+  const rawBox = new THREE.Box3().setFromObject(baseModel);
+  const rawSize = new THREE.Vector3();
+  rawBox.getSize(rawSize);
+
+  return {
+    baseFbx: baseModel,
+    clips,
+    rawBox,
+    rawHeight: Math.max(1e-3, rawSize.y),
+    source: 'glb',
+  };
+}
+
+/**
+ * Automatic FBX fallback loader if optimized GLB/JSON files are unavailable.
  */
 async function loadCharacterBundle(loader, prefix, moves, onStep) {
   const baseUrl = `./assets/chars/${prefix}/${prefix}_fighting_idle.fbx`;
@@ -122,7 +164,6 @@ async function loadCharacterBundle(loader, prefix, moves, onStep) {
   if (onStep) onStep();
 
   const remaining = moves.filter((m) => m !== 'fighting_idle');
-  // Load in batches of 4 to keep desktop load snappy without peaking RAM
   const CONCURRENCY = 4;
   for (let i = 0; i < remaining.length; i += CONCURRENCY) {
     const batch = remaining.slice(i, i + CONCURRENCY);
@@ -148,7 +189,6 @@ async function loadCharacterBundle(loader, prefix, moves, onStep) {
     );
   }
 
-  // Ensure raw bounding box measurement
   baseFbx.updateMatrixWorld(true);
   const rawBox = new THREE.Box3().setFromObject(baseFbx);
   const rawSize = new THREE.Vector3();
@@ -159,6 +199,7 @@ async function loadCharacterBundle(loader, prefix, moves, onStep) {
     clips,
     rawBox,
     rawHeight: Math.max(1e-3, rawSize.y),
+    source: 'fbx',
   };
 }
 
@@ -469,35 +510,38 @@ function paintThugVertexColors(geometry, variant = 0) {
   const halfW = Math.max(1e-3, Math.max(Math.abs(box.min.x), Math.abs(box.max.x)));
 
   const palettes = [
-    // Thug 0 (Sword): Dark vest + crimson red undershirt + dark charcoal pants
+    // Thug 0 (Blade Thug): Vibrant red/maroon vest + light warm undershirt + medium slate-brown trousers
     {
-      skin: new THREE.Color(0xd99e76),
-      hair: new THREE.Color(0x22252d),
-      vest: new THREE.Color(0x242833),
-      shirt: new THREE.Color(0xc42a2f),
-      pants: new THREE.Color(0x313642),
-      boots: new THREE.Color(0x1b1d24),
-      wrap: new THREE.Color(0x47423e),
+      skin: new THREE.Color(0xf4c19a),
+      hair: new THREE.Color(0x4a3b34),
+      vest: new THREE.Color(0xb8363e),
+      shirt: new THREE.Color(0xf0d6ba),
+      pants: new THREE.Color(0x5e5a64),
+      boots: new THREE.Color(0x433b38),
+      wrap: new THREE.Color(0x826d5c),
+      tankTop: false,
     },
-    // Thug 1 (Heavy Metal Pipe): Dark vest + off-white tank top + heavy dark grey pants
+    // Thug 1 (Pipe Thug): Crisp white tank top + exposed warm arms + dark grey trousers
     {
-      skin: new THREE.Color(0xcf926c),
-      hair: new THREE.Color(0x2f2520),
-      vest: new THREE.Color(0x232730),
-      shirt: new THREE.Color(0xe6e1d5),
-      pants: new THREE.Color(0x2c303a),
-      boots: new THREE.Color(0x191c22),
-      wrap: new THREE.Color(0x8a2c2c),
+      skin: new THREE.Color(0xedb68e),
+      hair: new THREE.Color(0x5b4434),
+      vest: new THREE.Color(0xf5f1e6),
+      shirt: new THREE.Color(0xf8f5ee),
+      pants: new THREE.Color(0x4d5464),
+      boots: new THREE.Color(0x3a3e48),
+      wrap: new THREE.Color(0xc94949),
+      tankTop: true,
     },
-    // Thug 2 (Bare-Handed Brawler): Charcoal biker vest + deep red undershirt + slate pants
+    // Thug 2 (Brawler): Bright grey/olive jacket + light shirt + warm brown-grey pants
     {
-      skin: new THREE.Color(0xc98a63),
-      hair: new THREE.Color(0x1d1f26),
-      vest: new THREE.Color(0x1f232c),
-      shirt: new THREE.Color(0x9e232a),
-      pants: new THREE.Color(0x373b46),
-      boots: new THREE.Color(0x1a1c22),
-      wrap: new THREE.Color(0xdfd5c3),
+      skin: new THREE.Color(0xeab086),
+      hair: new THREE.Color(0x463c38),
+      vest: new THREE.Color(0x748266),
+      shirt: new THREE.Color(0xe6dfd2),
+      pants: new THREE.Color(0x686058),
+      boots: new THREE.Color(0x423a35),
+      wrap: new THREE.Color(0xf4ecdc),
+      tankTop: false,
     },
   ];
 
@@ -513,24 +557,29 @@ function paintThugVertexColors(geometry, variant = 0) {
 
     let col;
     if (ny >= 0.83) {
-      // Head: dark cap/hair on top & back, warm skin on front face
-      if (ny >= 0.905 || z < -2.0) col = p.hair;
+      // Head: cap/hair on crown & back, warm sunlit skin on face
+      if (ny >= 0.915 || z < -2.4) col = p.hair;
       else col = p.skin;
     } else if (ny >= 0.54) {
       // Upper body & arms
       if (ax > 0.27) {
-        // Arms: upper sleeve undershirt, forearm skin, wrist tape
-        if (ax < 0.43) col = p.shirt;
-        else if (ax > 0.62 && ax < 0.72) col = p.wrap;
-        else col = p.skin;
+        if (p.tankTop) {
+          // Pipe thug wears a sleeveless white tank top -> full visible warm arms + wrist wraps
+          col = (ax > 0.62 && ax < 0.72) ? p.wrap : p.skin;
+        } else {
+          // Upper sleeve matches jacket/shirt, forearm skin, wrist wrap
+          if (ax < 0.43) col = variant === 2 ? p.vest : p.shirt;
+          else if (ax > 0.62 && ax < 0.72) col = p.wrap;
+          else col = p.skin;
+        }
       } else {
-        // Torso: open dark vest revealing undershirt down center front
-        if (ax < 0.085 && z > 1.5 && ny < 0.80) col = p.shirt;
-        else if (ny >= 0.78 && ax < 0.12) col = p.skin;
+        // Torso: open vest/jacket revealing undershirt, or clean white tank top
+        if (ax < 0.11 && Math.abs(z) > 1.2 && ny < 0.80) col = p.shirt;
+        else if (ny >= 0.77 && ax < 0.14) col = p.skin;
         else col = p.vest;
       }
     } else if (ny >= 0.115) {
-      // Heavy pants + belt line
+      // Trousers + belt line
       if (ny > 0.515) col = p.boots;
       else col = p.pants;
     } else {
@@ -548,49 +597,60 @@ function paintThugVertexColors(geometry, variant = 0) {
 /**
  * Helper to create a cel-shaded accessory mesh with crisp outline.
  */
-function makeCelPart(geom, colorHex, outlineThickness = 0.008) {
+function makeCelPart(geom, colorHex, outlineThickness = 0.006, outlineColor = 0x3a2a30) {
   const mat = createCelMaterial(null, {
     preserveTextures: false,
     color: colorHex,
     steps: 3,
-    rimIntensity: 0.18,
+    rimIntensity: 0.22,
   });
   const mesh = new THREE.Mesh(geom, mat);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   mesh.userData.skipCel = true;
-  const outline = createOutlineMesh(mesh, outlineThickness, 0x1a1e2e);
+  const outline = createOutlineMesh(mesh, outlineThickness, outlineColor);
   if (outline) mesh.add(outline);
   return mesh;
 }
 
 /**
- * Attach bulky thug silhouette gear (beanie/shades, broad vest shoulders) and
+ * Attach bulky thug silhouette gear (beanie/shades, distinct variant vest/tank shoulders) and
  * variant-specific weapon to right hand bone:
- *   variant 0 = stylized broad sword
- *   variant 1 = heavy metal pipe
- *   variant 2 = bare-handed brawler (taped fists)
+ *   variant 0 = stylized broad sword (red/maroon vest)
+ *   variant 1 = heavy metal pipe (white tank top)
+ *   variant 2 = bare-handed brawler (grey/olive jacket + taped fists)
  */
 function attachThugGear(bones, variant = 0) {
   const weaponTypes = ['sword', 'pipe', 'barehanded'];
   const weaponType = weaponTypes[variant % weaponTypes.length];
 
-  // Headgear: dark beanie/cap + street shades so thugs clearly look like distinct toughs
+  // Headgear: variant-colored cap/beanie + shades (brighter so head never reads as black blob)
   if (bones.head) {
-    const cap = makeCelPart(new THREE.SphereGeometry(11.6, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.58), 0x20242e);
+    const capColors = [0x6e2b32, 0x4c566a, 0x56614e];
+    const cap = makeCelPart(
+      new THREE.SphereGeometry(11.6, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.58),
+      capColors[variant % capColors.length],
+      0.0055,
+      0x3a2a30
+    );
     cap.scale.set(1.02, 0.92, 1.08);
     cap.position.set(0, 14.5, -0.5);
     bones.head.add(cap);
 
-    const visor = makeCelPart(new THREE.BoxGeometry(14.5, 3.2, 4.0), 0x151822, 0.006);
+    const visor = makeCelPart(new THREE.BoxGeometry(14.5, 3.2, 4.0), 0x32394a, 0.0045, 0x3a2a30);
     visor.position.set(0, 11.2, 9.6);
     bones.head.add(visor);
   }
 
-  // Broad muscular vest shoulder pads on Spine2 so upper torso reads wide & intimidating
+  // Broad muscular upper torso matching each variant's distinct daytime outfit
   if (bones.spine2) {
-    const vestColor = variant === 1 ? 0x232730 : 0x1e222b;
-    const collar = makeCelPart(new THREE.CylinderGeometry(16.5, 19.5, 16.0, 12), vestColor);
+    const torsoColors = [0xb0353d, 0xf2eee3, 0x707e63];
+    const collar = makeCelPart(
+      new THREE.CylinderGeometry(16.5, 19.5, 16.0, 12),
+      torsoColors[variant % torsoColors.length],
+      0.006,
+      0x3a2a30
+    );
     collar.scale.set(1.22, 1.0, 0.72);
     collar.position.set(0, 4.5, 0.5);
     bones.spine2.add(collar);
@@ -737,11 +797,17 @@ function createFallbackCharacter(role, targetHeight, colorHex) {
 }
 
 /**
- * Load all ASHA (14 FBX) and VEX (15 FBX) Mixamo rigged & animated character assets.
- * Returns factory functions to instantiate ASHA, the 3 bulky Thugs (SkeletonUtils.clone
- * of ASHA's skeleton), and massive boss VEX.
+ * Load ASHA and VEX Mixamo rigged & animated character assets.
+ * Primary path: compact `<char>_model.glb` (2K WebP textures, untouched Mixamo skeleton)
+ * + `<char>_clips.json` (parsed via THREE.AnimationClip.parse).
+ * Automatic fallback: original Mixamo FBXs via FBXLoader if GLB loading fails.
  */
-export async function loadCharacterAssets(onProgress) {
+export async function loadCharacterAssets(onProgressOrTracker) {
+  const isTracker = !!(onProgressOrTracker && typeof onProgressOrTracker.update === 'function');
+  const tracker = isTracker ? onProgressOrTracker : null;
+  const onProgress = !isTracker && typeof onProgressOrTracker === 'function' ? onProgressOrTracker : null;
+
+  const gltfLoader = new GLTFLoader();
   const fbxLoader = new FBXLoader();
   const totalSteps = ASHA_MOVES.length + VEX_MOVES.length;
   let completedSteps = 0;
@@ -753,24 +819,31 @@ export async function loadCharacterAssets(onProgress) {
     }
   };
 
-  let ashaBundle = null;
-  let vexBundle = null;
-
-  try {
-    ashaBundle = await loadCharacterBundle(fbxLoader, 'asha', ASHA_MOVES, () =>
-      bumpProgress('Loading ASHA animations...')
-    );
-  } catch (err) {
-    console.warn('[characterLoader] Failed to load ASHA FBX bundle:', err);
+  async function loadWithFallback(prefix, moves) {
+    try {
+      const bundle = await loadCharacterGlbBundle(gltfLoader, prefix, moves, tracker);
+      if (onProgress) {
+        completedSteps += moves.length;
+        onProgress(Math.min(1, completedSteps / totalSteps), `Loaded ${prefix.toUpperCase()}!`);
+      }
+      return bundle;
+    } catch (glbErr) {
+      console.warn(`[characterLoader] GLB load failed for ${prefix}, falling back to FBXLoader:`, glbErr);
+      try {
+        return await loadCharacterBundle(fbxLoader, prefix, moves, () =>
+          bumpProgress(`Loading ${prefix.toUpperCase()} FBX fallback...`)
+        );
+      } catch (fbxErr) {
+        console.warn(`[characterLoader] FBX fallback also failed for ${prefix}:`, fbxErr);
+        return null;
+      }
+    }
   }
 
-  try {
-    vexBundle = await loadCharacterBundle(fbxLoader, 'vex', VEX_MOVES, () =>
-      bumpProgress('Loading VEX animations...')
-    );
-  } catch (err) {
-    console.warn('[characterLoader] Failed to load VEX FBX bundle:', err);
-  }
+  const [ashaBundle, vexBundle] = await Promise.all([
+    loadWithFallback('asha', ASHA_MOVES),
+    loadWithFallback('vex', VEX_MOVES),
+  ]);
 
   // Optional static GLB fallback reference (never re-rigged)
   const tryStaticGlbFallback = async (role, targetHeight, colorHex) => {
@@ -885,7 +958,7 @@ export async function loadCharacterAssets(onProgress) {
       child.castShadow = true;
       child.receiveShadow = true;
 
-      const outline = createOutlineMesh(child, 0.009, 0x161924);
+      const outline = createOutlineMesh(child, 0.006, 0x3a2a30);
       if (outline) child.add(outline);
     }
 
